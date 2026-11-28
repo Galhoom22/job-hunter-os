@@ -2043,7 +2043,9 @@ try {
     command === 'update' ||
     (command === 'sync-mcp' && !opts.dryRun) ||
     (command === 'doctor' && opts.fix);
-  if (!opts.global && !opts.help && !opts.version && !subHasHelp && isMutatingLocalCommand && isSamePath(ROOT, HOME) && !hasInstallMarker(HOME)) {
+  const canonRoot = (() => { try { return fs.realpathSync(ROOT); } catch { return path.resolve(ROOT); } })();
+  const canonHome = (() => { try { return fs.realpathSync(HOME); } catch { return path.resolve(HOME); } })();
+  if (!opts.global && !opts.help && !opts.version && !subHasHelp && isMutatingLocalCommand && (isSamePath(ROOT, HOME) || isSamePath(canonRoot, canonHome)) && !hasInstallMarker(HOME)) {
     throw new Error(
       `Refusing to write workspace files directly into your home directory (${HOME}). Run \`veycraft init --global\` (or pass \`--global\`), or \`cd\` into a project directory first.`,
     );
