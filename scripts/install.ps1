@@ -1,4 +1,4 @@
-﻿param(
+param(
   [switch]$DryRun,
   [switch]$Uninstall,
   [switch]$Help
@@ -42,7 +42,7 @@ if ($DryRun) {
   Write-Host "[veycraft] DRY RUN — no files will be created or modified."
   Write-Host "  Repository:  $RepoUrl"
   Write-Host "  Target Home: $HomeDir"
-  Write-Host "  Actions:     clone/pull repo -> verify Node >= 18 -> run 'node $HomeDir\bin\cli.mjs init --global'"
+  Write-Host "  Actions:     clone/pull repo -> verify Node >= 22 -> run 'node $HomeDir\bin\cli.mjs init --global'"
   Write-Host "  Preserved:   $HomeDir\context\, $HomeDir\logs\, $HomeDir\browser-profile\, existing custom IDE rules"
   exit 0
 }
@@ -56,8 +56,8 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 
 if (Get-Command node -ErrorAction SilentlyContinue) {
   $nodeMajor = [int](node -p "Number(process.versions.node.split('.')[0])")
-  if ($nodeMajor -lt 18) {
-    Write-Error "[veycraft] Node.js >= 18 is required (found $(node -v)). Upgrade from https://nodejs.org/."
+  if ($nodeMajor -lt 22) {
+    Write-Error "[veycraft] Node.js >= 22 is required (found $(node -v)). Upgrade from https://nodejs.org/."
     exit 1
   }
 }

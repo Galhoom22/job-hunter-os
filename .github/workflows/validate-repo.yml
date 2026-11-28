@@ -222,6 +222,7 @@ jobs:
           node --check bin/profile-intelligence.mjs
           node --check bin/fast-ops.mjs
           node --check bin/browser-payloads.mjs
+          node --check bin/cdp-ops.mjs
           npm run pack:check
           node ./bin/cli.mjs --version --json
           node ./bin/cli.mjs eval --baseline
@@ -240,7 +241,7 @@ jobs:
 
           (
             cd "$ISO_PROJ"
-            HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" node "$REPO_DIR/bin/cli.mjs" init
+            HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" node "$REPO_DIR/bin/cli.mjs" init --ide all
             HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" node "$REPO_DIR/bin/cli.mjs" doctor
             HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" node "$REPO_DIR/bin/cli.mjs" eval --baseline
             HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" node "$REPO_DIR/bin/cli.mjs" eval --journeys
@@ -296,7 +297,7 @@ jobs:
           mkdir -p "$ISO_HOME"
           REPO_DIR="$(pwd)"
 
-          HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" CODEX_HOME="$ISO_HOME/.codex" node "$REPO_DIR/bin/cli.mjs" init --global
+          HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" CODEX_HOME="$ISO_HOME/.codex" node "$REPO_DIR/bin/cli.mjs" init --global --ide all
           HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" CODEX_HOME="$ISO_HOME/.codex" node "$REPO_DIR/bin/cli.mjs" doctor --global
           HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" CODEX_HOME="$ISO_HOME/.codex" node "$REPO_DIR/bin/cli.mjs" doctor --global --json >/dev/null
           HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" CODEX_HOME="$ISO_HOME/.codex" node "$REPO_DIR/bin/cli.mjs" status --global --json >/dev/null

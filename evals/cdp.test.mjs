@@ -47,6 +47,8 @@ const {
   clickCdpSelector,
   fillCdpSelector,
   dispatchTrustedMouseClick,
+  isLikelyFinalSubmitTarget,
+  parseFillManyInput,
   ensureCdpChrome,
   runCdpCli,
 } = await import(pathToFileURL(path.join(BIN_DIR, 'cdp-ops.mjs')).href);
@@ -433,7 +435,7 @@ test('7. Packaging hygiene, .gitignore exclusions, CLI help wiring, and agent ru
 
     const rootHelp = spawnSync(process.execPath, [CLI_PATH, '--help'], { cwd: ws, encoding: 'utf8' });
     assert.equal(rootHelp.status, 0, rootHelp.stderr);
-    assert.match(rootHelp.stdout, /veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|upload>/i);
+    assert.match(rootHelp.stdout, /veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>/i);
 
     const gitignore = fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8');
     assert.match(gitignore, /workspace\/\.chrome-profile\//);
@@ -1560,6 +1562,368 @@ test('16. Multi-tab ATS target switching, human jitter helper, and strict submis
     assert.match(snapSource, /empty_required_fields_count:\s*emptyRequiredFields\.length/);
     assert.match(snapSource, /validation_errors:\s*validationErrors/);
     assert.match(snapSource, /\[aria-invalid="true"\]/);
+  } finally {
+    MockWebSocket.handler = null;
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('17. Step 5 Turbo CDP: non-launching status, single-session fill-many (--stdin), zero-token wait, --fields-only snapshot & cross-origin iframe hints', async () => {
+  const wsDir = makeTempDir('veycraft-cdp-turbo-');
+  try {
+    // 1. `cdp status` does NOT launch Chrome when stopped (returns connected: false cleanly)
+    let spawnCalled = false;
+    const stoppedStatus = await runCdpCli(wsDir, ['status', '--json'], {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: async () => { const e = new Error('ECONNREFUSED'); e.code = 'ECONNREFUSED'; throw e; },
+      spawnImpl: () => { spawnCalled = true; return { unref() {} }; },
+    });
+    assert.equal(stoppedStatus.exitCode, 0);
+    assert.equal(stoppedStatus.data.connected, false);
+    assert.equal(stoppedStatus.data.running, false);
+    assert.equal(spawnCalled, false, 'cdp status must never auto-launch Chrome without --launch');
+
+    // 2. parseFillManyInput supports both array and selector->value object maps
+    assert.equal(parseFillManyInput('{"#name":"Reda","#city":{"value":"Cairo","combobox":true}}').length, 2);
+    assert.equal(parseFillManyInput('[{"selector":"#a","value":"1"}]')[0].selector, '#a');
+
+    // 3. Single-session `fill-many --stdin` + `--value-stdin` + `wait` + `snapshot --fields-only` + cross-origin iframe hint
+    let wsConnectCount = 0;
+    const filledMap = new Map();
+    let waitPoll = 0;
+    class CountingMockWs extends MockWebSocket {
+      constructor(url) {
+        super(url);
+        wsConnectCount++;
+      }
+    }
+
+    const mockHttp = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') {
+        return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0.0.0', 'Protocol-Version': '1.3' }) };
+      }
+      if (endpointPath === '/json/list') {
+        return {
+          status: 200,
+          body: JSON.stringify([{
+            id: 'TAB-TURBO',
+            type: 'page',
+            title: 'Greenhouse Embed',
+            url: 'https://acme.example/careers/1',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-TURBO',
+          }]),
+        };
+      }
+      throw new Error(`Unexpected path ${endpointPath}`);
+    };
+
+    let lastInserted = '';
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Runtime.enable' || req.method === 'Input.dispatchMouseEvent' || req.method === 'Input.dispatchKeyEvent') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Input.insertText') {
+        lastInserted = String(req.params?.text || '');
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        const expr = String(req.params?.expression || '');
+        if (expr.includes('const FIELDS_ONLY =')) {
+          const isFieldsOnly = expr.includes('const FIELDS_ONLY = true');
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: {
+                  ok: true,
+                  untrusted_external_data: true,
+                  fields_only: isFieldsOnly,
+                  url: 'https://acme.example/careers/1',
+                  title: 'Acme Apply',
+                  total_chars: 9500,
+                  truncated: false,
+                  text: isFieldsOnly ? '' : 'Long header footer text',
+                  links_count: isFieldsOnly ? 0 : 12,
+                  links: [],
+                  fields_count: 2,
+                  fields: [{ selector: '#first_name', label: 'First Name', type: 'text', value: '' }],
+                  empty_required_fields_count: 1,
+                  empty_required_fields: [{ selector: '#first_name', label: 'First Name', type: 'text' }],
+                  validation_errors: [],
+                  buttons_count: 1,
+                  buttons: [{ selector: '#next', text: 'Next', type: 'button', disabled: false }],
+                  frames_count: 1,
+                  frames: [{ src: 'https://boards.greenhouse.io/embed/job_app?for=acme&token=99', id: 'grnhse_iframe', name: null, same_origin: false, fields_count: null }],
+                  honeypots_detected: 1,
+                },
+              },
+            },
+          });
+          return;
+        }
+        if (expr.includes('__cdpInspectFill')) {
+          if (expr.includes('#missing-in-iframe')) {
+            sock.receive({
+              id: req.id,
+              result: {
+                result: {
+                  type: 'object',
+                  value: {
+                    ok: false,
+                    error: 'Element not found for selector: #missing-in-iframe Cross-origin iframe(s) detected (https://boards.greenhouse.io/embed/job_app?for=acme&token=99) — run `veycraft cdp open "https://boards.greenhouse.io/embed/job_app?for=acme&token=99"` to interact with the embedded form directly.',
+                    cross_origin_frames: ['https://boards.greenhouse.io/embed/job_app?for=acme&token=99'],
+                  },
+                },
+              },
+            });
+            return;
+          }
+          const selMatch = expr.match(/const selector = ("[^"]+");/);
+          const sel = selMatch ? JSON.parse(selMatch[1]) : '#field';
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: { ok: true, __cdpInspectFill: true, selector: sel, tag: 'input', type: 'text', has_coords: true, x: 100, y: 120 },
+              },
+            },
+          });
+          return;
+        }
+        if (expr.includes('selectNodeContents')) {
+          sock.receive({ id: req.id, result: { result: { type: 'boolean', value: true } } });
+          return;
+        }
+        if (expr.includes('dispatchChange')) {
+          const selMatch = expr.match(/const selector = ("[^"]+");/);
+          const sel = selMatch ? JSON.parse(selMatch[1]) : '#field';
+          filledMap.set(sel, lastInserted);
+          sock.receive({
+            id: req.id,
+            result: { result: { type: 'object', value: { found: true, tag: 'input', type: 'text', value: lastInserted } } },
+          });
+          return;
+        }
+        if (expr.includes('const wantText =')) {
+          waitPoll++;
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: { matched: waitPoll >= 3, url: 'https://acme.example/careers/step2', title: 'Step 2' },
+              },
+            },
+          });
+        }
+      }
+    };
+
+    const deps = {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: CountingMockWs,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttp,
+      sleepImpl: async () => {},
+    };
+
+    // fill-many fills 3 fields + skips 1 honeypot over ONE single WebSocket session!
+    wsConnectCount = 0;
+    const batchRes = await runCdpCli(wsDir, ['fill-many', '--stdin', '--json'], {
+      ...deps,
+      stdinText: JSON.stringify({
+        '#first_name': 'Reda',
+        '#email': 'reda@private.local',
+        '#years_ts': '5',
+        '#website_url_honeypot': 'trap-ignored',
+      }),
+    });
+    assert.equal(batchRes.exitCode, 0, JSON.stringify(batchRes.data));
+    assert.equal(wsConnectCount, 1, 'fill-many must reuse a single WebSocket connection for all fields');
+    assert.equal(batchRes.data.filled_count, 3);
+    assert.equal(batchRes.data.failed_count, 0);
+    assert.equal(batchRes.data.never_submitted, true);
+    assert.deepEqual(batchRes.data.honeypots_skipped, ['#website_url_honeypot']);
+    assert.equal(filledMap.get('#email'), 'reda@private.local');
+
+    // cdp fill --value-stdin reads PII from stdin without putting value in argv
+    const stdinFill = await runCdpCli(wsDir, ['fill', '#phone', '--value-stdin', '--json'], {
+      ...deps,
+      stdinText: '+201000000000\n',
+    });
+    assert.equal(stdinFill.exitCode, 0);
+    assert.equal(stdinFill.data.read_back_value, '+201000000000');
+
+    // cdp wait polls over ONE WebSocket until condition matches
+    wsConnectCount = 0;
+    waitPoll = 0;
+    const waitRes = await runCdpCli(wsDir, ['wait', '--selector', '#step2-form', '--text', 'Work Experience', '--json'], deps);
+    assert.equal(waitRes.exitCode, 0, JSON.stringify(waitRes.data));
+    assert.equal(wsConnectCount, 1);
+    assert.equal(waitRes.data.matched, true);
+    assert.equal(waitPoll, 3);
+
+    // cdp snapshot --fields-only strips text/links and reports cross-origin frames
+    const compactSnap = await runCdpCli(wsDir, ['snapshot', '--fields-only', '--json'], deps);
+    assert.equal(compactSnap.exitCode, 0);
+    assert.equal(compactSnap.data.fields_only, true);
+    assert.equal(compactSnap.data.text, '');
+    assert.equal(compactSnap.data.links_count, 0);
+    assert.equal(compactSnap.data.frames_count, 1);
+    assert.equal(compactSnap.data.frames[0].same_origin, false);
+
+    // Missing selector when cross-origin iframe exists returns actionable embed URL
+    const iframeErr = await runCdpCli(wsDir, ['fill', '#missing-in-iframe', 'val', '--json'], deps);
+    assert.equal(iframeErr.exitCode, 1);
+    assert.match(iframeErr.data.error, /Cross-origin iframe\(s\) detected.*boards\.greenhouse\.io/i);
+    assert.equal(iframeErr.data.cross_origin_frames[0], 'https://boards.greenhouse.io/embed/job_app?for=acme&token=99');
+  } finally {
+    MockWebSocket.handler = null;
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dry_run/cooldown submits while allowing Next & Autopilot', async () => {
+  const wsDir = makeTempDir('veycraft-cdp-submit-gate-');
+  try {
+    // 1. Classifier distinguishes step buttons vs final Submit buttons
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Next' }, '#next'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Continue to Review' }, 'button[type="submit"]'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Easy Apply' }, '.jobs-apply-button'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'a', type: '', text: 'Submit' }, 'a.apply'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Submit application' }, 'button[type="submit"]'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'إرسال الطلب' }, '#send-btn'), true);
+
+    fs.mkdirSync(path.join(wsDir, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'context'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'logs', 'applications-log.json'), '[]\n', 'utf8');
+
+    const mockHttp = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0.0.0' }) };
+      if (endpointPath === '/json/list') {
+        return {
+          status: 200,
+          body: JSON.stringify([{
+            id: 'TAB-GATE',
+            type: 'page',
+            title: 'Greenhouse Submit',
+            url: 'https://boards.greenhouse.io/acme/jobs/1',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-GATE',
+          }]),
+        };
+      }
+      throw new Error(`Unexpected path ${endpointPath}`);
+    };
+
+    let mouseClicks = 0;
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Runtime.enable') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Input.dispatchMouseEvent') {
+        if (req.params?.type === 'mouseReleased') mouseClicks++;
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        const expr = String(req.params?.expression || '');
+        if (expr.includes('__cdpInspectClick')) {
+          const isNext = expr.includes('#next-step');
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: {
+                  ok: true,
+                  __cdpInspectClick: true,
+                  selector: isNext ? '#next-step' : '#submit_app',
+                  tag: 'button',
+                  type: isNext ? 'button' : 'submit',
+                  text: isNext ? 'Next' : 'Submit application',
+                  url_before: 'https://boards.greenhouse.io/acme/jobs/1',
+                  has_coords: true,
+                  x: 300,
+                  y: 500,
+                },
+              },
+            },
+          });
+          return;
+        }
+        sock.receive({ id: req.id, result: { result: { type: 'string', value: 'https://boards.greenhouse.io/acme/jobs/1/confirmation' } } });
+      }
+    };
+
+    const deps = {
+      nodeVersion: '22.12.0',
+      source: REPO_ROOT,
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttp,
+      sleepImpl: async () => {},
+    };
+
+    // Case A: dry_run: true blocks even when --confirm-submit is passed!
+    fs.writeFileSync(path.join(wsDir, 'config', 'guardrails.yaml'), 'dry_run: true\nmax_applications_per_day: 10\nmax_per_platform:\n  greenhouse: 3\n', 'utf8');
+    const dryBlocked = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--json'], deps);
+    assert.equal(dryBlocked.exitCode, 1);
+    assert.equal(dryBlocked.data.blocked_by, 'dry_run');
+    assert.equal(mouseClicks, 0, 'Zero mouse clicks may fire when blocked by dry_run');
+
+    // Step button (#next-step) is STILL allowed under dry_run: true
+    const nextOk = await runCdpCli(wsDir, ['click', '#next-step', '--json'], deps);
+    assert.equal(nextOk.exitCode, 0);
+    assert.equal(mouseClicks, 1);
+
+    // Case B: dry_run: false, WITHOUT --confirm-submit and WITHOUT autopilot -> BLOCKED!
+    mouseClicks = 0;
+    fs.writeFileSync(path.join(wsDir, 'config', 'guardrails.yaml'), 'dry_run: false\nmax_applications_per_day: 10\nmax_per_platform:\n  greenhouse: 3\n', 'utf8');
+    const unconfirmed = await runCdpCli(wsDir, ['click', '#submit_app', '--json'], deps);
+    assert.equal(unconfirmed.exitCode, 1);
+    assert.equal(unconfirmed.data.blocked_by, 'missing_confirm_submit');
+    assert.equal(mouseClicks, 0);
+
+    // Case C: dry_run: false WITH --confirm-submit -> ALLOWED + writes receipt to logs/submissions/!
+    const confirmed = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--json'], deps);
+    assert.equal(confirmed.exitCode, 0, JSON.stringify(confirmed.data));
+    assert.equal(mouseClicks, 1);
+    assert.equal(confirmed.data.authorization, 'confirm_submit');
+    assert.ok(confirmed.data.submission_receipt?.startsWith('logs/submissions/'));
+    assert.ok(fs.existsSync(path.join(wsDir, confirmed.data.submission_receipt)));
+
+    // Case D: Opt-in autopilot.auto_submit: true in context/brief.json -> ALLOWED without --confirm-submit!
+    mouseClicks = 0;
+    fs.writeFileSync(path.join(wsDir, 'context', 'brief.json'), JSON.stringify({ autopilot: { auto_submit: true } }), 'utf8');
+    const autoOk = await runCdpCli(wsDir, ['click', '#submit_app', '--json'], deps);
+    assert.equal(autoOk.exitCode, 0, JSON.stringify(autoOk.data));
+    assert.equal(autoOk.data.authorization, 'autopilot');
+    assert.equal(mouseClicks, 1);
+
+    // Case E: Tripped 24h circuit-breaker blocks BOTH `cdp open` and `cdp click` even in Autopilot!
+    const futureIso = new Date(Date.now() + 3600_000).toISOString();
+    fs.writeFileSync(
+      path.join(wsDir, 'logs', 'circuit-breaker.json'),
+      JSON.stringify({ platforms: { greenhouse: { status: 'tripped', cooldown_until: futureIso, trigger_signal: 'HTTP 429' } } }),
+      'utf8',
+    );
+    mouseClicks = 0;
+    const cbOpen = await runCdpCli(wsDir, ['open', 'https://boards.greenhouse.io/acme/jobs/2', '--json'], deps);
+    assert.equal(cbOpen.exitCode, 1);
+    assert.equal(cbOpen.data.blocked_by, 'circuit_breaker');
+
+    const cbClick = await runCdpCli(wsDir, ['click', '#next-step', '--json'], deps);
+    assert.equal(cbClick.exitCode, 1);
+    assert.equal(cbClick.data.blocked_by, 'circuit_breaker');
+    assert.equal(mouseClicks, 0);
   } finally {
     MockWebSocket.handler = null;
     fs.rmSync(wsDir, { recursive: true, force: true });

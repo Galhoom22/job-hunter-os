@@ -40,6 +40,7 @@ const {
   getBrowserPayload,
 } = await import(pathToFileURL(path.join(BIN_DIR, 'browser-payloads.mjs')).href);
 const { fetchTextWithSafeRedirects } = await import(pathToFileURL(path.join(BIN_DIR, 'fs-safety.mjs')).href);
+const { matchNaturalLanguageRoute, detectInstalledIdes, verifyArtifactTarget, readSkillByName } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
 
 function makeTempWs() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-fast-ops-'));
@@ -807,6 +808,222 @@ test('11. ensureBaselineCvPdf generates, caches by cv.md SHA-256, and invalidate
     assert.equal(third.cached, false);
     assert.equal(renderCount, 2);
     assert.notEqual(third.sha, first.sha);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('12. Scored Natural-Language Intent Router handles EN/AR direct apply, triage vs apply disambiguation, and slash priority', () => {
+  const cases = [
+    ['apply to this job', 'application-prep-and-fill'],
+    ['I want to apply to a job on LinkedIn', 'application-prep-and-fill'],
+    ['Help me apply for this backend role: https://boards.greenhouse.io/acme/jobs/99', 'application-prep-and-fill'],
+    ['Fill out this job application form', 'application-prep-and-fill'],
+    ['قدّم على الوظيفة دي', 'application-prep-and-fill'],
+    ['عايز أقدم على وظيفة في لينكدإن', 'application-prep-and-fill'],
+    ['أريد التقديم على هذه الوظيفة https://jobs.lever.co/acme/123', 'application-prep-and-fill'],
+    ['املأ فورم التقديم ده', 'application-prep-and-fill'],
+    // Disambiguation: advisory triage vs direct apply vs batch daily-run vs freelance vs profile
+    ['Analyze this LinkedIn job and tell me whether I should apply.', 'job-discovery-and-triage'],
+    ['هل أقدم على الوظيفة دي ولا لأ؟ حلل الوظيفة', 'job-discovery-and-triage'],
+    ['دور على وظائف ريموت بايثون', 'job-discovery-and-triage'],
+    ['ابدأ التقديم اليومي', 'daily-run'],
+    ['فصّل السي في للوظيفة دي', 'tailor-cv'],
+    ['تقرير التقديمات وتحليل الرفض', 'tracking-and-insights'],
+    ['Update my LinkedIn profile for this job', 'profile-intelligence'],
+    ['حدّث بروفايلي لهذه الوظيفة', 'profile-intelligence'],
+  ];
+
+  for (const [prompt, expectedIntent] of cases) {
+    const res = matchNaturalLanguageRoute(prompt);
+    assert.equal(res.intent, expectedIntent, `Prompt "${prompt}" routed to "${res.intent}", expected "${expectedIntent}"`);
+    assert.ok(Number.isInteger(res.confidence_score) && res.confidence_score > 0, `Expected confidence_score > 0 for "${prompt}"`);
+    assert.equal(typeof res.matches, 'undefined', 'Internal matches function must not leak onto route output');
+    assert.equal(typeof res.score, 'undefined', 'Internal score function must not leak onto route output');
+  }
+
+  // Explicit slash command wins with top score 100 even when mixed with other keywords
+  const slashRes = matchNaturalLanguageRoute('/apply-url https://boards.greenhouse.io/acme/jobs/1');
+  assert.equal(slashRes.intent, 'application-prep-and-fill');
+  assert.equal(slashRes.confidence_score, 100);
+});
+
+test('13. Step 3 DX hardening: $HOME write refusal, --ide auto detection, brief actionable hint, and verify <dir> doc excludes', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-dx-step3-'));
+  const fakeHome = path.join(tmpBase, 'home');
+  const projDir = path.join(tmpBase, 'proj');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(projDir, { recursive: true });
+  // Simulate a machine with ONLY Cursor installed in $HOME
+  fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
+  const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, CODEX_HOME: '', NO_COLOR: '1' };
+
+  try {
+    // 1. Running `veycraft onboard` or `veycraft init` directly from $HOME refuses cleanly without writing context/
+    const homeOnboard = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'onboard', '--non-interactive', '--role', 'Backend Eng'],
+      { cwd: fakeHome, env, encoding: 'utf8', timeout: 10000 },
+    );
+    assert.notEqual(homeOnboard.status, 0, 'onboard from $HOME must refuse');
+    assert.match(homeOnboard.stderr, /Refusing to write workspace files directly into your home directory/i);
+    assert.equal(fs.existsSync(path.join(fakeHome, 'context')), false, 'context/ must NOT be created in $HOME');
+
+    const homeInit = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'init'],
+      { cwd: fakeHome, env, encoding: 'utf8', timeout: 10000 },
+    );
+    assert.notEqual(homeInit.status, 0, 'local init without --global from $HOME must refuse');
+    assert.match(homeInit.stderr, /init --global/i);
+
+    // 2. `veycraft brief` in an empty project prints an actionable onboard hint
+    const emptyBrief = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'brief'],
+      { cwd: projDir, env, encoding: 'utf8', timeout: 10000 },
+    );
+    assert.equal(emptyBrief.status, 0);
+    assert.match(emptyBrief.stdout, /Hint:.*veycraft onboard/i);
+
+    // 3. Default `veycraft init` (`--ide auto`) installs universal .agents/skills + detected Cursor ONLY, skipping undetected IDEs
+    const detected = detectInstalledIdes({ root: projDir, home: fakeHome, env, isGlobal: false });
+    assert.equal(detected.has('cursor'), true);
+    assert.equal(detected.has('kiro'), false);
+    assert.equal(detected.has('roo'), false);
+
+    const autoInit = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'init'],
+      { cwd: projDir, env, encoding: 'utf8', timeout: 15000 },
+    );
+    assert.equal(autoInit.status, 0, autoInit.stderr);
+    assert.ok(fs.existsSync(path.join(projDir, '.agents', 'skills', 'daily-run', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(projDir, '.cursor', 'rules', 'job-hunter.mdc')));
+    assert.equal(fs.existsSync(path.join(projDir, '.roo')), false, 'Undetected Roo directory must not be created under --ide auto');
+    assert.equal(fs.existsSync(path.join(projDir, '.kiro')), false, 'Undetected Kiro directory must not be created under --ide auto');
+    assert.equal(fs.existsSync(path.join(projDir, 'WARP.md')), false, 'WARP.md must not clutter project root under --ide auto');
+
+    // 4. `verify <dir>` skips scaffold/repo root docs (AGENTS.md, AUTHORS.md with em-dashes) while verifying real deliverables
+    fs.writeFileSync(
+      path.join(projDir, 'resume-clean.html'),
+      '<!doctype html><html><body><h1>Nadia Mansour</h1><p>Senior Backend Engineer building reliable Node.js APIs.</p></body></html>\n',
+      'utf8',
+    );
+    const verifyRes = verifyArtifactTarget(projDir, { root: projDir, source: REPO_ROOT, home: fakeHome, cwd: projDir });
+    assert.equal(verifyRes.ok, true, `Expected verify <dir> to ignore AGENTS.md/AUTHORS.md em-dashes, got: ${JSON.stringify(verifyRes.results)}`);
+    assert.equal(verifyRes.file_count, 1);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('14. Step 7 Radar Memory (seen.json, same-day append, ETag 304, 503 retry, --min-fit) & Session Token Reduction (sectioned get_skill + slim AGENTS/REGISTRY)', async () => {
+  const ws = makeTempWs();
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-step7-home-'));
+  try {
+    writeSampleContext(ws);
+    fs.writeFileSync(
+      path.join(ws, 'context', 'feeds.yaml'),
+      [
+        'feeds:',
+        '  - name: Remote Feed',
+        '    enabled: true',
+        '    url: https://remote-radar.example/jobs.json',
+      ].join('\n'),
+      'utf8',
+    );
+
+    let attempts = 0;
+    let sawIfNoneMatch = null;
+    const nowPosted = new Date().toISOString();
+    const payloadText = JSON.stringify({
+      jobs: [
+        { title: 'Senior TypeScript Node.js Engineer', url: 'https://remote-radar.example/j/101', company: 'CloudOne', budget: '$4,000', posted_at: nowPosted, tags: ['TypeScript', 'Node.js', 'PostgreSQL'] },
+        { title: 'Junior WordPress Theme Fix', url: 'https://remote-radar.example/j/102', company: 'BlogCo', budget: '$600', posted_at: nowPosted, tags: ['PHP'] },
+      ],
+    });
+
+    const mockFetch = async (_href, opts) => {
+      attempts++;
+      sawIfNoneMatch = opts?.headers?.['If-None-Match'] || null;
+      // Attempt 1 returns transient 503 -> automatic retry succeeds on Attempt 2 with ETag!
+      if (attempts === 1) {
+        return { status: 503, headers: { get: (k) => (k.toLowerCase() === 'retry-after' ? '0' : null) }, text: 'Service Unavailable' };
+      }
+      if (sawIfNoneMatch === '"etag-v1"') {
+        return { status: 304, headers: { get: () => null }, text: '' };
+      }
+      return {
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'etag' ? '"etag-v1"' : 'application/json') },
+        text: payloadText,
+      };
+    };
+    const lookupOk = async () => [{ address: '93.184.216.34', family: 4 }];
+
+    // 1. Morning scan on 2026-11-28: recovers from 503 via 1x retry, applies --min-fit 70, writes seen.json & http-cache.json
+    const morning = await scanAllConfiguredFeeds(ws, {
+      todayOverride: '2026-11-28',
+      minFit: 70,
+      retryDelayMs: 1,
+      lookupImpl: lookupOk,
+      fetchImpl: mockFetch,
+      home: fakeHome,
+    });
+    assert.equal(morning.ok, true);
+    assert.equal(attempts, 2, 'Should retry once after initial HTTP 503');
+    assert.equal(morning.returned_count, 1, 'Low-fit PHP role should be filtered out by minFit=70');
+    assert.equal(morning.filtered_min_fit, 1);
+    assert.ok(fs.existsSync(path.join(ws, 'logs', 'radar', 'seen.json')));
+    assert.ok(fs.existsSync(path.join(ws, 'logs', 'radar', 'http-cache.json')));
+
+    // 2. Evening scan on same day (2026-11-28): sends If-None-Match -> 304 cache hit + appends to 2026-11-28.md without erasing morning section!
+    const evening = await scanAllConfiguredFeeds(ws, {
+      todayOverride: '2026-11-28',
+      retryDelayMs: 1,
+      lookupImpl: lookupOk,
+      fetchImpl: mockFetch,
+      home: fakeHome,
+    });
+    assert.equal(sawIfNoneMatch, '"etag-v1"');
+    assert.equal(evening.source_statuses[0].cached, true);
+    const digestMd = fs.readFileSync(path.join(ws, 'logs', 'radar', '2026-11-28.md'), 'utf8');
+    const runHeaders = digestMd.match(/^## Scan Run —/gm) || [];
+    assert.equal(runHeaders.length, 2, 'Evening scan must append a second Scan Run section instead of overwriting morning shortlist');
+
+    // 3. Next morning scan (2026-11-29): prior-day items in seen.json are automatically filtered out unless includeSeen=true!
+    const nextDay = await scanAllConfiguredFeeds(ws, {
+      todayOverride: '2026-11-29',
+      retryDelayMs: 1,
+      lookupImpl: lookupOk,
+      fetchImpl: mockFetch,
+      home: fakeHome,
+    });
+    assert.equal(nextDay.filtered_seen, 2);
+    assert.equal(nextDay.returned_count, 0);
+
+    const withSeen = await scanAllConfiguredFeeds(ws, {
+      todayOverride: '2026-11-29',
+      includeSeen: true,
+      write: false,
+      retryDelayMs: 1,
+      lookupImpl: lookupOk,
+      fetchImpl: mockFetch,
+      home: fakeHome,
+    });
+    assert.equal(withSeen.items.some(i => i.url.endsWith('/101')), true);
+
+    // 4. Sectioned skill loading cuts payload size dramatically & AGENTS.md + REGISTRY.md stay under 21 KB combined
+    const fullSkill = readSkillByName('fill-and-apply', { root: REPO_ROOT, source: REPO_ROOT, home: fakeHome });
+    const secSkill = readSkillByName('fill-and-apply', { root: REPO_ROOT, source: REPO_ROOT, home: fakeHome, section: 'Anti-Patterns' });
+    assert.ok(secSkill.matched_sections.length >= 1);
+    assert.ok(secSkill.bytes < fullSkill.content.length * 0.4, `Expected sectioned read (${secSkill.bytes}B) < 40% of full skill (${fullSkill.content.length}B)`);
+
+    const agentsBytes = fs.statSync(path.join(REPO_ROOT, 'AGENTS.md')).size;
+    const registryBytes = fs.statSync(path.join(REPO_ROOT, 'skills', 'REGISTRY.md')).size;
+    assert.ok(agentsBytes + registryBytes < 21000, `Expected slimmed session preamble < 21 KB (was 56 KB), got ${agentsBytes + registryBytes} bytes`);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });

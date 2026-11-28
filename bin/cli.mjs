@@ -13,6 +13,8 @@ import {
   PLACEHOLDER_RE,
   resolveGlobalRoot as resolveGlobalRootBase,
   hasInstallMarker,
+  hasWorkspaceMarker,
+  detectInstalledIdes,
   isGlobalRoot as isGlobalRootBase,
   resolveCodexHome as resolveCodexHomeBase,
   mcpTargetFiles as mcpTargetFilesBase,
@@ -88,7 +90,7 @@ const BOOLEAN_FLAGS = new Set(['--global', '-g', '--help', '-h', '--version', '-
 const positional = [];
 const opts = {
   global: false,
-  ide: 'all',
+  ide: 'auto',
   help: false,
   version: false,
   strict: false,
@@ -230,7 +232,7 @@ for (let i = 0; i < ARGV.length; i++) {
     else opts.maxWords = val;
   } else if (a === '--ide') {
     const val = ARGV[++i];
-    if (!val || val.startsWith('-')) argErr = '--ide requires an IDE name (e.g., all, codex, gemini, copilot, claude, cursor, antigravity, opencode, windsurf, devin, cline, roo, kiro, junie, zed, goose, aider).';
+    if (!val || val.startsWith('-')) argErr = '--ide requires an IDE name (e.g., auto, all, codex, gemini, copilot, claude, cursor, antigravity, opencode, windsurf, devin, cline, roo, kiro, junie, zed, goose, aider).';
     else opts.ide = val.toLowerCase();
   } else if (a.startsWith('--ide=')) {
     const val = a.slice(6).toLowerCase();
@@ -336,7 +338,7 @@ function resolveRoot() {
   const globalRoot = resolveGlobalRoot();
   if (opts.global) return globalRoot;
   if (command === 'init') return process.cwd();
-  if (hasInstallMarker(process.cwd())) return process.cwd();
+  if (hasWorkspaceMarker(process.cwd())) return process.cwd();
   if (hasInstallMarker(globalRoot)) return globalRoot;
   return process.cwd();
 }
@@ -420,7 +422,7 @@ function ensurePrivateGitignore(root) {
 
 // ---------------- IDE skill injection ----------------
 const SUPPORTED_IDES = new Set([
-  'all', 'antigravity', 'claude', 'cursor', 'codex', 'gemini', 'copilot',
+  'auto', 'all', 'antigravity', 'claude', 'cursor', 'codex', 'gemini', 'copilot',
   'opencode', 'windsurf', 'devin', 'cline', 'roo', 'kiro', 'junie', 'zed', 'goose', 'aider',
 ]);
 
@@ -463,7 +465,17 @@ function installIdeSkills(srcRoot, targetRoot, { isGlobal, ide, preserve = false
   if (!SUPPORTED_IDES.has(ide)) {
     throw new Error(`Unsupported --ide "${ide}". Use: ${[...SUPPORTED_IDES].join(', ')}`);
   }
-  const want = name => ide === 'all' || ide === name;
+  const detectedSet = ide === 'auto'
+    ? detectInstalledIdes({ root: targetRoot, home: HOME, env: process.env, isGlobal })
+    : null;
+  const want = name => {
+    if (ide === 'all') return true;
+    if (ide === 'auto') {
+      if (name === 'all') return false;
+      return detectedSet.has(name);
+    }
+    return ide === name;
+  };
   let written = 0;
   const skipped = [];
 
@@ -476,8 +488,8 @@ function installIdeSkills(srcRoot, targetRoot, { isGlobal, ide, preserve = false
   };
 
   if (isGlobal) {
-    // Universal agentskills.io auto-discovery (~/.agents/skills/) for Codex, OpenCode, Copilot, Goose, Zed, Roo
-    if (want('codex') || want('opencode') || want('copilot') || want('goose') || want('zed') || want('roo')) {
+    // Universal agentskills.io auto-discovery (~/.agents/skills/) — always installed on auto/all or matching agents
+    if (ide === 'auto' || want('codex') || want('opencode') || want('copilot') || want('goose') || want('zed') || want('roo')) {
       written += copyTree(path.join(srcRoot, '.agents', 'skills'), path.join(HOME, '.agents', 'skills'), { preserve, skipped });
     }
     // OpenAI Codex CLI global AGENTS.md (~/.codex/AGENTS.md or $CODEX_HOME/AGENTS.md)
@@ -568,8 +580,8 @@ function installIdeSkills(srcRoot, targetRoot, { isGlobal, ide, preserve = false
       warn(`Preserved ${skipped.length} existing global IDE skill/rule collision(s) (pass --force to overwrite).`);
     }
   } else {
-    // Local project mode: copy skills, workflows, and IDE entrypoints safely
-    if (want('codex') || want('gemini') || want('opencode') || want('copilot') || want('goose') || want('zed') || want('roo') || want('claude') || want('cursor') || want('kiro')) {
+    // Local project mode: copy universal .agents/skills on auto/all or matching agents, plus detected/selected IDE entrypoints
+    if (ide === 'auto' || want('codex') || want('gemini') || want('opencode') || want('copilot') || want('goose') || want('zed') || want('roo') || want('claude') || want('cursor') || want('kiro')) {
       written += copyTree(path.join(srcRoot, '.agents', 'skills'), path.join(targetRoot, '.agents', 'skills'), { preserve });
     }
     if (want('antigravity') || want('windsurf') || want('devin')) {
@@ -667,9 +679,15 @@ function syncMcp({
 
 // ---------------- init ----------------
 const SCAFFOLD_DIRS = ['skills', 'adapters', 'templates', 'config', 'schemas', 'prompts', 'docs', 'mcp', 'evals'];
-const ROOT_MD_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'WARP.md', 'CRUSH.md', 'NOTICE', 'AUTHORS.md', 'PROVENANCE.json', 'LICENSE'];
+const CORE_ROOT_FILES = ['AGENTS.md', 'NOTICE', 'AUTHORS.md', 'PROVENANCE.json', 'LICENSE'];
+const OPTIONAL_IDE_ROOT_FILES = [
+  ['CLAUDE.md', 'claude'],
+  ['GEMINI.md', 'gemini'],
+  ['WARP.md', 'all'],
+  ['CRUSH.md', 'all'],
+];
 
-function scaffoldFrom(srcRoot, targetRoot, { isUpdate = false } = {}) {
+function scaffoldFrom(srcRoot, targetRoot, { isUpdate = false, ide = 'all' } = {}) {
   refuseSymlink(targetRoot);
   fs.mkdirSync(targetRoot, { recursive: true });
 
@@ -684,7 +702,19 @@ function scaffoldFrom(srcRoot, targetRoot, { isUpdate = false } = {}) {
   if (fs.existsSync(srcInvariants)) {
     writeAtomic(path.join(targetRoot, 'config', 'invariants.txt'), fs.readFileSync(srcInvariants), { preserve: false });
   }
-  for (const name of ROOT_MD_FILES) {
+  const detectedSet = ide === 'auto'
+    ? detectInstalledIdes({ root: targetRoot, home: HOME, env: process.env, isGlobal: isGlobalRoot(targetRoot) })
+    : null;
+  for (const name of CORE_ROOT_FILES) {
+    const s = path.join(srcRoot, name);
+    if (fs.existsSync(s)) writeAtomic(path.join(targetRoot, name), fs.readFileSync(s), { preserve: false });
+  }
+  for (const [name, ownerIde] of OPTIONAL_IDE_ROOT_FILES) {
+    const include = ide === 'all'
+      || ide === ownerIde
+      || (name === 'GEMINI.md' && ide === 'antigravity')
+      || (ide === 'auto' && ownerIde !== 'all' && (detectedSet.has(ownerIde) || (name === 'GEMINI.md' && detectedSet.has('antigravity'))));
+    if (!include) continue;
     const s = path.join(srcRoot, name);
     if (fs.existsSync(s)) writeAtomic(path.join(targetRoot, name), fs.readFileSync(s), { preserve: false });
   }
@@ -737,7 +767,7 @@ function escapeXml(str) {
 function cmdInit() {
   console.log(paint('36', `\n${ATTRIBUTION_BANNER}\n`));
   const isGlobal = opts.global;
-  scaffoldFrom(SOURCE, ROOT, { isUpdate: false });
+  scaffoldFrom(SOURCE, ROOT, { isUpdate: false, ide: opts.ide });
   writeAtomic(
     path.join(ROOT, '.veycraft-install.json'),
     JSON.stringify({ version: 2, scope: isGlobal ? 'global' : 'local', installed_at: new Date().toISOString() }, null, 2) + '\n',
@@ -809,7 +839,7 @@ function cmdUpdate() {
       warn('Could not reach GitHub via git; refreshing from local package copy instead.');
     }
 
-    scaffoldFrom(srcRoot, ROOT, { isUpdate: true });
+    scaffoldFrom(srcRoot, ROOT, { isUpdate: true, ide: opts.ide });
     // Also refresh bin/ & scripts/ if target is ~/.veycraft (or legacy ~/.job-hunter-os)
     if (!isSamePath(ROOT, srcRoot)) {
       copyTree(path.join(srcRoot, 'bin'), path.join(ROOT, 'bin'), { preserve: false });
@@ -1978,7 +2008,7 @@ Core & Verification Commands:
   veycraft brief [--refresh] [--no-write] [--autopilot | --no-autopilot] [--json] Compile/read context/brief.json (< 400 tokens, zero PII, opt-in autopilot)
   veycraft feed-scan (--all | --url <u> | --file <p>) [--top <n>] [--min-budget <n>] [--json] Zero-token SSRF-safe RSS/Atom/JSON radar & daily digest
   veycraft browser-script <distill-feed|distill-form|batch-fill> [--json] Output read-only DOM distiller or non-submitting batch-fill payload
-  veycraft cdp <status|login|close|open|snapshot|eval|click|fill|upload> [--port 9222] [--json] Native 127.0.0.1 Chrome DevTools Protocol CLI (zero MCP lock-in)
+  veycraft cdp <status|login|close|open|snapshot|eval|click|fill|fill-many|wait|upload> [--port 9222] [--json] Native 127.0.0.1 Chrome DevTools Protocol CLI (zero MCP lock-in)
   veycraft eval [--baseline | --file <json> | --journeys] Run deterministic safety assertions & journey tests
   veycraft proof [--global | -g]                   Generate reproducible proof-card.svg & proof-card.md
   veycraft status [--global | -g] [--json]         Print readiness gates, warm-up cap & pipeline funnel summary
@@ -2002,10 +2032,22 @@ Info & Safety:
 
 // ---------------- dispatch ----------------
 try {
-  if (Number(process.versions.node.split('.')[0]) < 18) {
-    throw new Error(`Node.js >= 18 is required (found ${process.versions.node}). Upgrade from https://nodejs.org/.`);
+  if (Number(process.versions.node.split('.')[0]) < 22) {
+    throw new Error(`Node.js >= 22 is required (found ${process.versions.node}). Upgrade from https://nodejs.org/.`);
   }
   if (argErr) throw new Error(argErr);
+  const subHasHelp = [...fastOpsArgs, ...cdpArgs, ...careerSyncArgs, ...careerWriteArgs, ...preSubmitArgs].some(a => a === '--help' || a === '-h');
+  const isMutatingLocalCommand =
+    command === 'init' ||
+    command === 'onboard' ||
+    command === 'update' ||
+    (command === 'sync-mcp' && !opts.dryRun) ||
+    (command === 'doctor' && opts.fix);
+  if (!opts.global && !opts.help && !opts.version && !subHasHelp && isMutatingLocalCommand && isSamePath(ROOT, HOME) && !hasInstallMarker(HOME)) {
+    throw new Error(
+      `Refusing to write workspace files directly into your home directory (${HOME}). Run \`veycraft init --global\` (or pass \`--global\`), or \`cd\` into a project directory first.`,
+    );
+  }
   const isCareerMigrate = command === 'career' && (positional[1] || '').toLowerCase() === 'migrate';
   if (opts.apply && !isCareerMigrate) {
     throw new Error('Option --apply is only supported with `veycraft career migrate`.');

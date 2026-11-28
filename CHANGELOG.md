@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-11-28 — Turbo CDP (`fill-many`, `wait`, `iframes`), Programmatic Submit Gate, Radar Memory & 63% Session Token Reduction
+
+### Added, Fixed & Changed
+- **Turbo Native CDP Engine (`bin/cdp-ops.mjs`, `evals/cdp.test.mjs`):**
+  - Added `veycraft cdp fill-many [<json>|--stdin]` to fill entire multi-field ATS/freelance forms over a **single WebSocket session** in one LLM turn (automatically skipping honeypot controls and returning a consolidated read-back table) plus `cdp fill <selector> --value-stdin` so PII never touches `argv`.
+  - Added zero-token `veycraft cdp wait (--selector|--text|--url)` polling inside Node (`120 ms` interval) to eliminate LLM snapshot loops between wizard steps.
+  - Upgraded `veycraft cdp snapshot` with `--fields-only` (`~80%` smaller form payloads), deep open Shadow DOM + same-origin iframe field walking, `frames` reporting, and actionable cross-origin iframe `src` hints on `click`/`fill` (e.g., embedded Greenhouse/Ashby forms).
+  - Changed `veycraft cdp status` to a non-launching probe by default (`--launch` opt-in).
+- **Programmatic Submit & Circuit-Breaker Enforcement (`bin/cdp-ops.mjs`, `evals/cdp.test.mjs`):** Wired `evaluatePreSubmitGate` and `logs/circuit-breaker.json` directly into `cdp open` and `cdp click` — blocking final `Submit` clicks in code when `dry_run: true`, caps are reached, a platform is in 24h cooldown, or `--confirm-submit` / opt-in `autopilot.auto_submit: true` is absent (while preserving `Next` / `Continue` / `Review` step buttons and writing `logs/submissions/` audit receipts).
+- **63% Smaller Session Preamble & Sectioned Skill Reads (`AGENTS.md`, `skills/REGISTRY.md`, `docs/AGENT_QUEUE_PLAYBOOK.md`, `bin/core-ops.mjs`, `bin/mcp-server.mjs`):** Compressed `AGENTS.md + skills/REGISTRY.md` from `56 KB` (`~14k` tokens) to `20.7 KB` (`~5.2k` tokens) and added `section` filtering to `readSkillByName()` and `veycraft_get_skill`.
+- **Scored EN/AR Intent Router, Radar Memory & First-Run DX (`bin/core-ops.mjs`, `bin/fast-ops.mjs`, `bin/fs-safety.mjs`, `bin/cli.mjs`, `package.json`):**
+  - Upgraded `veycraft route` to scored matching (`confidence_score`) with Arabic diacritic normalization and natural EN/AR direct-apply phrases.
+  - Added cross-day `logs/radar/seen.json` memory, `ETag / 304` conditional caching, automatic `1x` retry on `429/5xx`, `--min-fit <0..100>`, and non-destructive same-day `logs/radar/YYYY-MM-DD.md` appending to `veycraft feed-scan`.
+  - Set `veycraft init` default to `--ide auto`, blocked accidental local scaffolding inside `$HOME`, excluded workspace docs from `veycraft verify <dir>`, added `veycraft brief` onboarding hints, unified `Node.js >= 22.0.0`, and documented `Workday`/`Taleo` scope boundaries (`165/165` unit & journey tests, `20/20` eval assertions, `0/0` npm dependencies).
+
 ## [2.9.1] - 2026-11-27 — Production CDP Hardening, Dynamic Tech-Recruiter Compensation Engine & Apply-First Exhaustion Ladder
 
 ### Added & Fixed

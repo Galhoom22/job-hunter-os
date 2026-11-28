@@ -2,7 +2,7 @@
 
 # Veycraft
 
-**أداة CLI بصفر تبعيات، خادم MCP أصيل، و56 مهارة ذكاء اصطناعي للبحث عن الوظائف، العمل الحر العالمي، وإدارة مستودعات GitHub بدون `git clone` — داخل محرّر البرمجة الذي تستخدمه بالفعل.**
+**أداة CLI بصفر تبعيات، خادم MCP أصيل، و56 مهارة ذكاء اصطناعي (43 مهارة أساسية + 13 دليل منصات) للبحث عن الوظائف، العمل الحر العالمي، وإدارة مستودعات GitHub بدون `git clone` — داخل محرّر البرمجة الذي تستخدمه بالفعل.**
 
 تُخفّض استهلاك التوكنز للمتصفح والسياق بنسبة **85%–95%** عبر المسار المحلي السريع بصفر توكنز (`brief`، `feed-scan`، مستخلص DOM الآمن، والتعبئة الفردية `batch-fill`) مع فرض **صفر خبرات مختلقة** و**بوابات موافقة بشرية صارمة (`APPROVE`)**.
 
@@ -26,7 +26,7 @@
 
 ## التشغيل في 60 ثانية
 
-يتطلب **Node.js `>= 18.0.0`** (Windows وmacOS وLinux · `0` تبعيات تشغيل / `0` تبعيات تطوير · Playwright وNotion MCP اختياريان تمامًا).
+يتطلب **Node.js `>= 22.0.0`** (Windows وmacOS وLinux · `0` تبعيات تشغيل / `0` تبعيات تطوير · `WebSocket` مدمج لمحرك CDP الأصيل · Playwright وNotion MCP اختياريان تمامًا).
 
 <div dir="ltr" align="left">
 
@@ -141,6 +141,7 @@ flowchart LR
 ### 1. البحث عن الوظائف وتفصيل الـ CV لـ ATS بصدق
 - **الأوامر:** `npx veycraft feed-scan --all` · `/quick-tailor` · `/tailor-cv` · `/apply-url <url>` · `/daily-run`
 - يمسح الخلاصات محليًا بتقييم `Fit Score (0–100)`، ويُنتج سيرة ذاتية أحادية العمود (`HTML` + `TXT` + `.doc` متوافق مع Word بدون تزوير `.docx`) مع **خريطة أدلة** ومقارنة كلمات ATS وعزل المهارات الناقصة في **`True Gaps`**، ثم يتوقف عند جدول قراءة DOM الحي بانتظار موافقة بشرية صريحة `APPROVE`.
+- **حدود نطاق منصات ATS بوضوح:** المنصات المدعومة ونماذج ATS العامة (`LinkedIn`، `Greenhouse`، `Lever`، `Ashby`، `SmartRecruiters`، `Wellfound`، `Wuzzuf` وغيرها) تدعم التعبئة الآلية حتى بوابة `APPROVE`. أما بوابات الحسابات المنفصلة المعقدة (`Workday` و`Taleo`) فمضبوطة عمدًا على `max_per_platform: 0` في [`config/guardrails.yaml`](config/guardrails.yaml) لحماية الحسابات، وتُسلَّم عبر بطاقة تقديم يدوي جاهزة في 30 ثانية (ملف PDF الموثّق + الإجابات المحسوبة مسبقًا).
 
 ### 2. العمل الحر العالمي عبر المتصفح الحقيقي
 - **الأوامر:** `/freelance-service` ([المهارة 55](skills/55-freelance-profile-and-service-publisher.md)) · `/freelance-bid` ([المهارة 56](skills/56-freelance-offer-radar-and-batch-bidder.md))
@@ -160,10 +161,10 @@ flowchart LR
 
 | الأمر | الوظيفة |
 |---|---|
-| `veycraft init [--global] [--ide <name>]` | تهيئة مساحة العمل (`~/.veycraft` أو محليًا) وربط مهارات المحررات وMCP بأمان |
+| `veycraft init [--global] [--ide <auto\|all\|name>]` | تهيئة مساحة العمل (`~/.veycraft` أو محليًا) وربط مهارات المحررات المكتشفة وMCP بأمان |
 | `veycraft onboard [--non-interactive \| --stdin]` | معالج إعداد في 60 ثانية ينشئ ملفات `context/` وملخص `context/brief.json` (`< 400` توكن) |
 | `veycraft brief [--refresh] [--ensure-baseline-pdf] [--autopilot] [--json]` | بناء/قراءة ملخص المرشّح (`mtimeMs + sha256`)، كاش PDF الأساسي، وإعدادات Autopilot الاختيارية |
-| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|upload>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` (إدخال موثوق ورفع PDF بدون حوار OS) |
+| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` (`fill-many` في نداء واحد، `wait`، كشف `iframes`، وحماية برمجية لزر `Submit`) |
 | `veycraft feed-scan --all [--json]` | مسح خلاصات RSS/Atom/JSON (`حد أقصى 4` متزامنة، محمي من SSRF) ← `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | توليد سكربتات استخراج DOM أو تعبئة نماذج موحدة آمنة بلا أي إرسال تلقائي |
 | `veycraft ui [--port <n>] [--no-open]` | تشغيل الواجهة المحلية للقراءة فقط على `127.0.0.1` (الجاهزية، Kanban، التحليلات، الاستوديو، 56 مهارة) |
@@ -256,8 +257,8 @@ npm update -g veycraft && veycraft update --global
 # إزالة الأداة العالمية فقط (تبقى بياناتك في ~/.veycraft سليمة)
 npm uninstall -g veycraft
 
-# تشغيل كامل اختبارات التحقق (20/20 تقييم · 133/133 رحلة · 141/141 اختبار وحدة)
-npm run prepublishOnly && node --test evals/*.test.mjs
+# تشغيل كامل اختبارات التحقق (20/20 تقييم · 133/133 رحلة · 144/144 اختبار وحدة + pack:check)
+npm run prepublishOnly
 ```
 
 </div>

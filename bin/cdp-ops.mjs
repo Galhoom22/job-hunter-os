@@ -13,7 +13,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { assertSafeCliInputPath, detectHeadlessBrowser } from './core-ops.mjs';
-import { isObj, refuseSymlink } from './fs-safety.mjs';
+import { evaluatePreSubmitGate } from './career-intelligence.mjs';
+import { isObj, refuseSymlink, writeAtomic } from './fs-safety.mjs';
 
 export const CDP_HOST = '127.0.0.1';
 export const DEFAULT_CDP_PORT = 9222;
@@ -21,7 +22,7 @@ export const DEFAULT_TIMEOUT_MS = 20000;
 export const DEFAULT_MAX_CHARS = 12000;
 export const DEFAULT_LOGIN_URL = 'https://www.linkedin.com/login';
 export const MIN_CDP_NODE_MAJOR = 22;
-export const CDP_SUBCOMMANDS = Object.freeze(['status', 'login', 'close', 'open', 'snapshot', 'eval', 'click', 'fill', 'upload', 'help']);
+export const CDP_SUBCOMMANDS = Object.freeze(['status', 'login', 'close', 'open', 'snapshot', 'eval', 'click', 'fill', 'fill-many', 'wait', 'upload', 'help']);
 
 const CLOUD_METADATA_HOSTS = new Set([
   '169.254.169.254',
@@ -1125,10 +1126,12 @@ async function evalInPage(client, expression, { timeoutMs = DEFAULT_TIMEOUT_MS }
   return res.result.description ?? null;
 }
 
-function buildSnapshotExpression(maxChars) {
+function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
   const safeMax = Math.max(500, Math.min(100000, Number(maxChars) || DEFAULT_MAX_CHARS));
+  const onlyFieldsFlag = Boolean(fieldsOnly);
   return `(() => {
     const MAX_CHARS = ${safeMax};
+    const FIELDS_ONLY = ${onlyFieldsFlag};
     const stripInvisible = (str) => {
       let out = '';
       const s = String(str || '');
@@ -1149,7 +1152,8 @@ function buildSnapshotExpression(maxChars) {
       if (!el || el.nodeType !== 1) return false;
       if (el.hidden) return false;
       if (el.getAttribute('aria-hidden') === 'true') return false;
-      const cs = window.getComputedStyle(el);
+      const win = el.ownerDocument?.defaultView || window;
+      const cs = win.getComputedStyle(el);
       if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 || rect.height > 0 || el.getClientRects().length > 0;
@@ -1157,26 +1161,27 @@ function buildSnapshotExpression(maxChars) {
 
     const uniqueSel = (el) => {
       try {
+        const rootDoc = el.getRootNode?.() || el.ownerDocument || document;
         const tag = String(el.tagName || '').toLowerCase();
         if (el.id) {
           const s = '#' + escId(el.id);
-          if (document.querySelectorAll(s).length === 1) return s;
+          if (rootDoc.querySelectorAll?.(s).length === 1) return s;
         }
         const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
         if (testId) {
           const attr = el.hasAttribute('data-testid') ? 'data-testid' : 'data-test';
           const s = '[' + attr + '="' + escAttr(testId) + '"]';
-          if (document.querySelectorAll(s).length === 1) return s;
+          if (rootDoc.querySelectorAll?.(s).length === 1) return s;
         }
         const name = el.getAttribute('name');
         if (name) {
           const s = tag + '[name="' + escAttr(name) + '"]';
-          if (document.querySelectorAll(s).length === 1) return s;
+          if (rootDoc.querySelectorAll?.(s).length === 1) return s;
         }
         const aria = el.getAttribute('aria-label');
         if (aria && aria.length <= 80) {
           const s = tag + '[aria-label="' + escAttr(aria) + '"]';
-          if (document.querySelectorAll(s).length === 1) return s;
+          if (rootDoc.querySelectorAll?.(s).length === 1) return s;
         }
         const parts = [];
         let cur = el;
@@ -1185,7 +1190,7 @@ function buildSnapshotExpression(maxChars) {
           if (cur.id) {
             parts.unshift('#' + escId(cur.id));
             const joined = parts.join(' > ');
-            if (document.querySelectorAll(joined).length === 1) return joined;
+            if (rootDoc.querySelectorAll?.(joined).length === 1) return joined;
             break;
           }
           let idx = 1;
@@ -1196,7 +1201,7 @@ function buildSnapshotExpression(maxChars) {
           }
           parts.unshift(cTag + ':nth-of-type(' + idx + ')');
           const joined = parts.join(' > ');
-          if (document.querySelectorAll(joined).length === 1) return joined;
+          if (rootDoc.querySelectorAll?.(joined).length === 1) return joined;
           cur = cur.parentElement;
         }
         return parts.join(' > ') || tag;
@@ -1206,18 +1211,19 @@ function buildSnapshotExpression(maxChars) {
     };
 
     const resolveLabel = (el) => {
+      const rootDoc = el.ownerDocument || document;
       const aria = el.getAttribute('aria-label');
       if (aria) return stripInvisible(aria).slice(0, 100);
       const labelledBy = el.getAttribute('aria-labelledby');
       if (labelledBy) {
-        const txt = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ');
+        const txt = labelledBy.split(/\\s+/).map(id => rootDoc.getElementById?.(id)?.textContent || '').join(' ');
         if (stripInvisible(txt)) return stripInvisible(txt).slice(0, 100);
       }
       if (el.id) {
-        const lbl = document.querySelector('label[for="' + escAttr(el.id) + '"]');
+        const lbl = rootDoc.querySelector?.('label[for="' + escAttr(el.id) + '"]');
         if (lbl?.textContent) return stripInvisible(lbl.textContent).slice(0, 100);
       }
-      const parentLbl = el.closest('label');
+      const parentLbl = el.closest?.('label');
       if (parentLbl?.textContent) return stripInvisible(parentLbl.textContent).slice(0, 100);
       const ph = el.getAttribute('placeholder');
       if (ph) return stripInvisible(ph).slice(0, 100);
@@ -1230,7 +1236,7 @@ function buildSnapshotExpression(maxChars) {
       .map(l => stripInvisible(l))
       .filter(Boolean);
     const fullText = cleanedLines.join('\\n');
-    const text = fullText.slice(0, MAX_CHARS);
+    const text = FIELDS_ONLY ? '' : fullText.slice(0, MAX_CHARS);
 
     const lowerSample = fullText.slice(0, 4000).toLowerCase();
     const hasCaptchaNode = Boolean(document.querySelector('[class*="captcha" i], [id*="captcha" i], iframe[src*="turnstile" i], iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], #challenge-form'));
@@ -1240,25 +1246,73 @@ function buildSnapshotExpression(maxChars) {
       ? 'captcha'
       : (hasPw && hasLoginTitle ? 'login' : null);
 
+    const frames = [];
+    for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+      if (frames.length >= 20) break;
+      const rawSrc = String(ifr.getAttribute('src') || ifr.src || '').trim();
+      let resolvedSrc = rawSrc;
+      if (rawSrc && !/^(?:about:|javascript:|data:)/i.test(rawSrc)) {
+        try { resolvedSrc = new URL(rawSrc, window.location.href).href; } catch {}
+      }
+      let sameOrigin = false;
+      let frameFieldsCount = null;
+      try {
+        const cd = ifr.contentDocument;
+        if (cd) {
+          sameOrigin = true;
+          frameFieldsCount = cd.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="combobox"]').length;
+        }
+      } catch {
+        sameOrigin = false;
+      }
+      if (!resolvedSrc && !sameOrigin) continue;
+      frames.push({
+        src: resolvedSrc || 'about:blank',
+        id: ifr.id || null,
+        name: ifr.getAttribute('name') || null,
+        same_origin: sameOrigin,
+        fields_count: frameFieldsCount,
+      });
+    }
+
+    const collectDeepAll = (selectorList) => {
+      const out = [];
+      const visit = (root) => {
+        try {
+          for (const el of Array.from(root.querySelectorAll(selectorList))) out.push(el);
+          for (const node of Array.from(root.querySelectorAll('*'))) {
+            if (node.shadowRoot) visit(node.shadowRoot);
+            if (node.tagName === 'IFRAME') {
+              try { if (node.contentDocument) visit(node.contentDocument); } catch {}
+            }
+          }
+        } catch {}
+      };
+      visit(document);
+      return out;
+    };
+
     const links = [];
-    const seenHref = new Set();
-    for (const a of Array.from(document.querySelectorAll('a[href]'))) {
-      if (links.length >= 60) break;
-      if (!isVisible(a)) continue;
-      const href = String(a.href || a.getAttribute('href') || '').trim();
-      if (!href || /^javascript:/i.test(href)) continue;
-      const label = stripInvisible(a.innerText || a.textContent || a.getAttribute('aria-label') || '').slice(0, 120);
-      if (!label) continue;
-      const key = href + '::' + label;
-      if (seenHref.has(key)) continue;
-      seenHref.add(key);
-      links.push({ text: label, href, selector: uniqueSel(a) });
+    if (!FIELDS_ONLY) {
+      const seenHref = new Set();
+      for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+        if (links.length >= 60) break;
+        if (!isVisible(a)) continue;
+        const href = String(a.href || a.getAttribute('href') || '').trim();
+        if (!href || /^javascript:/i.test(href)) continue;
+        const label = stripInvisible(a.innerText || a.textContent || a.getAttribute('aria-label') || '').slice(0, 120);
+        if (!label) continue;
+        const key = href + '::' + label;
+        if (seenHref.has(key)) continue;
+        seenHref.add(key);
+        links.push({ text: label, href, selector: uniqueSel(a) });
+      }
     }
 
     const HONEYPOT_RE = /honeypot|trap|bot[_-]?check|website_url_honeypot|hp[_-]?field/i;
     const fields = [];
     let honeypotsDetected = 0;
-    for (const el of Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="combobox"]'))) {
+    for (const el of collectDeepAll('input, textarea, select, [contenteditable="true"], [role="combobox"]')) {
       if (fields.length >= 60) break;
       const tag = el.tagName.toLowerCase();
       const type = String(el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : '')).toLowerCase();
@@ -1304,14 +1358,14 @@ function buildSnapshotExpression(maxChars) {
       .filter(f => f.required && !f.disabled && (f.type === 'checkbox' || f.type === 'radio' ? !f.checked : !String(f.value || '').trim()))
       .map(f => ({ label: f.label, type: f.type, selector: f.selector }));
 
-    const validationErrors = Array.from(document.querySelectorAll('[role="alert"], .artdeco-inline-feedback--error, [aria-invalid="true"]'))
+    const validationErrors = collectDeepAll('[role="alert"], .artdeco-inline-feedback--error, [aria-invalid="true"]')
       .filter(el => isVisible(el))
-      .map(el => el.matches('[aria-invalid="true"]') ? ('Invalid: ' + resolveLabel(el)) : stripInvisible(el.innerText || el.textContent || '').slice(0, 160))
+      .map(el => el.matches?.('[aria-invalid="true"]') ? ('Invalid: ' + resolveLabel(el)) : stripInvisible(el.innerText || el.textContent || '').slice(0, 160))
       .filter(Boolean)
       .slice(0, 20);
 
     const buttons = [];
-    for (const btn of Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))) {
+    for (const btn of collectDeepAll('button, input[type="submit"], input[type="button"], [role="button"]')) {
       if (buttons.length >= 40) break;
       if (!isVisible(btn)) continue;
       const textLabel = stripInvisible(btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '').slice(0, 80);
@@ -1327,12 +1381,13 @@ function buildSnapshotExpression(maxChars) {
     return {
       ok: true,
       untrusted_external_data: true,
+      fields_only: FIELDS_ONLY,
       url: String(window.location.href || ''),
       title: stripInvisible(document.title || ''),
       ready_state: String(document.readyState || ''),
       auth_or_challenge_detected: authChallenge,
       total_chars: fullText.length,
-      truncated: fullText.length > MAX_CHARS,
+      truncated: !FIELDS_ONLY && fullText.length > MAX_CHARS,
       text,
       links_count: links.length,
       links,
@@ -1343,6 +1398,8 @@ function buildSnapshotExpression(maxChars) {
       validation_errors: validationErrors,
       buttons_count: buttons.length,
       buttons,
+      frames_count: frames.length,
+      frames,
       honeypots_detected: honeypotsDetected,
     };
   })()`;
@@ -1598,7 +1655,16 @@ function buildInspectTargetForClickExpression(selector) {
       return { ok: false, error: 'Invalid CSS selector: ' + found.__selectorError };
     }
     if (!found || !found.el) {
-      return { ok: false, error: 'Element not found for selector: ' + selector };
+      const xFrames = [];
+      for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+        try { if (ifr.contentDocument) continue; } catch {}
+        const src = String(ifr.getAttribute('src') || ifr.src || '').trim();
+        if (src && !/^(?:about:|javascript:|data:)/i.test(src)) xFrames.push(src);
+      }
+      const frameHint = xFrames.length > 0
+        ? ' Cross-origin iframe(s) detected (' + xFrames.slice(0, 3).join(', ') + ') — run veycraft cdp open "' + xFrames[0] + '" to interact with the embedded form directly.'
+        : '';
+      return { ok: false, error: 'Element not found for selector: ' + selector + frameHint, ...(xFrames.length > 0 ? { cross_origin_frames: xFrames } : {}) };
     }
     const { el, root, offsetX, offsetY } = found;
     if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') {
@@ -1677,7 +1743,16 @@ function buildInspectTargetForFillExpression(selector) {
       return { ok: false, error: 'Invalid CSS selector: ' + found.__selectorError };
     }
     if (!found || !found.el) {
-      return { ok: false, error: 'Element not found for selector: ' + selector };
+      const xFrames = [];
+      for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+        try { if (ifr.contentDocument) continue; } catch {}
+        const src = String(ifr.getAttribute('src') || ifr.src || '').trim();
+        if (src && !/^(?:about:|javascript:|data:)/i.test(src)) xFrames.push(src);
+      }
+      const frameHint = xFrames.length > 0
+        ? ' Cross-origin iframe(s) detected (' + xFrames.slice(0, 3).join(', ') + ') — run veycraft cdp open "' + xFrames[0] + '" to interact with the embedded form directly.'
+        : '';
+      return { ok: false, error: 'Element not found for selector: ' + selector + frameHint, ...(xFrames.length > 0 ? { cross_origin_frames: xFrames } : {}) };
     }
     const { el, root, offsetX, offsetY } = found;
     const tag = String(el.tagName || '').toLowerCase();
@@ -1895,13 +1970,301 @@ export async function dispatchTrustedMouseClick(client, x, y, { timeoutMs = 5000
   return { x: cx, y: cy };
 }
 
-export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-  const info = await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
+export function isLikelyFinalSubmitTarget(targetInfo = {}, selector = '') {
+  const tag = String(targetInfo?.tag || '').toLowerCase();
+  if (tag === 'a') return false;
+  const type = String(targetInfo?.type || '').toLowerCase();
+  const text = String(targetInfo?.text || '').trim();
+  const sel = String(selector || '').trim();
+
+  // Step navigation, modal launchers, search, login, draft save, and file upload triggers are NEVER final submit
+  const NON_SUBMIT_STEP_RE = /\b(next|continue|review|back|previous|prev|cancel|close|dismiss|sign\s*in|log\s*in|register|search|filter|upload|attach|browse|save\s+draft|save\s+and\s+continue|easy\s+apply|apply\s+now|apply\s+on\s+company|apply\s+manually|guest)\b|(?:التالي|مراجعة|رجوع|إلغاء|تسجيل\s+الدخول|بحث|رفع)/i;
+  if (text && NON_SUBMIT_STEP_RE.test(text)) return false;
+  if (!text && sel && /\b(next|continue|review|back|upload|search|login|easy-apply)\b/i.test(sel)) return false;
+
+  const EXPLICIT_SUBMIT_TEXT_RE = /\b(submit\s+application|submit\s+proposal|submit\s+bid|publish\s+service|publish\s+gig|send\s+application|confirm\s+and\s+submit|complete\s+application|^submit$)\b|(?:إرسال\s+الطلب|ارسال\s+الطلب|تقديم\s+الطلب|أرسل\s+العرض|انشر\s+الخدمة|^إرسال$|^تقديم$)/i;
+  if (text && EXPLICIT_SUBMIT_TEXT_RE.test(text)) return true;
+  if (type === 'submit') return true;
+  if (/(?:^|[\s>#\[])(?:submit|btn-submit|submit-btn|submit_app|application-submit)(?:$|[\s.#\]"'])/i.test(sel) || /type=["']submit["']/i.test(sel)) {
+    return true;
+  }
+  return false;
+}
+
+export function inferPlatformFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    if (h.includes('linkedin.com')) return 'linkedin';
+    if (h.includes('greenhouse.io')) return 'greenhouse';
+    if (h.includes('lever.co')) return 'lever';
+    if (h.includes('ashbyhq.com')) return 'ashby';
+    if (h.includes('myworkdayjobs.com') || h.includes('workday.com')) return 'workday';
+    if (h.includes('taleo.net') || h.includes('oraclecloud.com')) return 'taleo';
+    if (h.includes('smartrecruiters.com')) return 'smartrecruiters';
+    if (h.includes('breezy.hr')) return 'breezyhr';
+    if (h.includes('wellfound.com')) return 'wellfound';
+    if (h.includes('wuzzuf.net')) return 'wuzzuf';
+    if (h.includes('upwork.com')) return 'upwork';
+    if (h.includes('fiverr.com')) return 'fiverr';
+    if (h.includes('mostaql.com')) return 'mostaql';
+    if (h.includes('khamsat.com')) return 'khamsat';
+    if (h.includes('freelancer.com')) return 'freelancer';
+    if (h.includes('malt.')) return 'malt';
+    if (h.includes('indeed.')) return 'indeed';
+    if (h.includes('glassdoor.')) return 'glassdoor';
+    if (h.includes('stepstone.')) return 'stepstone';
+    if (h.includes('naukri.com')) return 'naukri';
+  } catch { /* ignore */ }
+  return null;
+}
+
+function checkWorkspaceCircuitBreaker(root, rawUrl, { home = os.homedir(), nowMs = Date.now() } = {}) {
+  if (!root) return { ok: true };
+  const platform = inferPlatformFromUrl(rawUrl);
+  if (!platform) return { ok: true, platform: null };
+  const resolvedRoot = path.resolve(root);
+  const cbPath = path.join(resolvedRoot, 'logs', 'circuit-breaker.json');
+  if (!fs.existsSync(cbPath)) return { ok: true, platform };
+  try {
+    refuseSymlink(cbPath, resolvedRoot, home);
+    const cb = JSON.parse(fs.readFileSync(cbPath, 'utf8'));
+    const entry = cb?.platforms?.[platform];
+    if (entry && entry.status === 'tripped' && entry.cooldown_until) {
+      const untilMs = Date.parse(entry.cooldown_until);
+      if (Number.isFinite(untilMs) && untilMs > nowMs) {
+        return {
+          ok: false,
+          platform,
+          cooldown_until: entry.cooldown_until,
+          trigger_signal: entry.trigger_signal || 'anti-bot cooldown',
+          error: `Circuit breaker active for "${platform}" until ${entry.cooldown_until} (${entry.trigger_signal || 'anti-bot cooldown'}). Browser action refused.`,
+        };
+      }
+    }
+  } catch { /* ignore missing/unreadable optional cb */ }
+  return { ok: true, platform };
+}
+
+function isAutopilotSubmitEnabled(root, { home = os.homedir() } = {}) {
+  if (!root) return false;
+  const resolvedRoot = path.resolve(root);
+  const briefPath = path.join(resolvedRoot, 'context', 'brief.json');
+  if (!fs.existsSync(briefPath)) return false;
+  try {
+    refuseSymlink(briefPath, resolvedRoot, home);
+    const parsed = JSON.parse(fs.readFileSync(briefPath, 'utf8'));
+    return Boolean(parsed?.autopilot?.auto_submit === true);
+  } catch {
+    return false;
+  }
+}
+
+function evaluateCdpSubmitGuard(root, {
+  targetInfo,
+  selector,
+  confirmSubmit = false,
+  home = os.homedir(),
+  sourceRoot = null,
+} = {}) {
+  const resolvedRoot = root ? path.resolve(root) : null;
+  const url = String(targetInfo?.url_before || '');
+  const platform = inferPlatformFromUrl(url);
+
+  // 1. Check workspace guardrails & pre-submit gate when workspace config/logs exist
+  let gateSummary = null;
+  if (resolvedRoot) {
+    const hasGuardrails = fs.existsSync(path.join(resolvedRoot, 'config', 'guardrails.yaml'));
+    const hasLedger = fs.existsSync(path.join(resolvedRoot, 'logs', 'applications-log.json'));
+    const hasCb = fs.existsSync(path.join(resolvedRoot, 'logs', 'circuit-breaker.json'));
+    if (hasGuardrails || hasLedger || hasCb) {
+      const gate = evaluatePreSubmitGate(resolvedRoot, { platform, url }, { home, sourceRoot });
+      gateSummary = {
+        dry_run: Boolean(gate.checks?.daily_cap?.dry_run),
+        today_counted: gate.checks?.daily_cap?.today_counted ?? 0,
+        effective_cap: gate.checks?.daily_cap?.effective_cap ?? null,
+        platform,
+      };
+      if (gate.checks?.daily_cap?.dry_run === true) {
+        return {
+          ok: false,
+          blocked_by: 'dry_run',
+          error: `Refusing final Submit click on "${targetInfo?.text || selector}" while dry_run: true in config/guardrails.yaml.`,
+          gate: gateSummary,
+        };
+      }
+      if (!gate.ok && Array.isArray(gate.violations) && gate.violations.length > 0) {
+        return {
+          ok: false,
+          blocked_by: gate.violations[0].code || 'pre_submit_gate',
+          error: gate.violations[0].message,
+          gate: gateSummary,
+        };
+      }
+    }
+  }
+
+  // 2. Require explicit --confirm-submit (human APPROVE) OR opt-in autopilot.auto_submit === true
+  const autopilotAllowed = isAutopilotSubmitEnabled(resolvedRoot, { home });
+  if (!confirmSubmit && !autopilotAllowed) {
+    return {
+      ok: false,
+      blocked_by: 'missing_confirm_submit',
+      error: `Refusing final Submit click on "${targetInfo?.text || selector}" without --confirm-submit (explicit human APPROVE required, or enable autopilot.auto_submit in context/brief.json).`,
+      gate: gateSummary,
+    };
+  }
+
+  return {
+    ok: true,
+    authorization: confirmSubmit ? 'confirm_submit' : 'autopilot',
+    gate: gateSummary,
+  };
+}
+
+function writeSubmissionClickReceipt(root, payload, { home = os.homedir() } = {}) {
+  if (!root) return null;
+  try {
+    const resolvedRoot = path.resolve(root);
+    const subDir = path.join(resolvedRoot, 'logs', 'submissions');
+    fs.mkdirSync(subDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const safePlat = String(payload.platform || 'web').replace(/[^a-z0-9_-]/gi, '');
+    const relPath = path.join('logs', 'submissions', `${stamp}-${safePlat}.json`).replace(/\\/g, '/');
+    const absPath = path.join(resolvedRoot, relPath);
+    writeAtomic(absPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600, boundary: resolvedRoot, home });
+    return relPath;
+  } catch {
+    return null;
+  }
+}
+
+export function parseFillManyInput(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    throw new Error('`veycraft cdp fill-many` requires a non-empty JSON array or selector->value object (argument or --stdin).');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(`Invalid JSON for \`cdp fill-many\`: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const entries = [];
+  if (Array.isArray(parsed)) {
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      if (!isObj(item) || typeof item.selector !== 'string' || !item.selector.trim()) {
+        throw new Error(`fill-many item at index ${i} must be an object with a non-empty "selector" string.`);
+      }
+      entries.push({
+        selector: item.selector.trim(),
+        value: item.value === undefined || item.value === null ? '' : String(item.value),
+        combobox: Boolean(item.combobox),
+      });
+    }
+  } else if (isObj(parsed)) {
+    for (const [sel, val] of Object.entries(parsed)) {
+      if (!sel.trim()) continue;
+      if (isObj(val) && Object.prototype.hasOwnProperty.call(val, 'value')) {
+        entries.push({
+          selector: sel.trim(),
+          value: val.value === undefined || val.value === null ? '' : String(val.value),
+          combobox: Boolean(val.combobox),
+        });
+      } else {
+        entries.push({
+          selector: sel.trim(),
+          value: val === undefined || val === null ? '' : String(val),
+          combobox: false,
+        });
+      }
+    }
+  } else {
+    throw new Error('`cdp fill-many` JSON must be an array of { selector, value, combobox? } or an object mapping { selector: value }.');
+  }
+  if (entries.length === 0) {
+    throw new Error('`cdp fill-many` received 0 fields to fill.');
+  }
+  if (entries.length > 60) {
+    throw new Error(`\`cdp fill-many\` supports at most 60 fields per call (received ${entries.length}).`);
+  }
+  return entries;
+}
+
+async function readAllStdinText(stdinStream = process.stdin) {
+  if (!stdinStream) return '';
+  const chunks = [];
+  for await (const chunk of stdinStream) {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+  }
+  return chunks.join('');
+}
+
+function buildWaitConditionExpression({ selector = null, text = null, urlSubstr = null } = {}) {
+  return `(() => {
+    const sel = ${JSON.stringify(selector || null)};
+    const wantText = ${JSON.stringify(text || null)};
+    const wantUrl = ${JSON.stringify(urlSubstr || null)};
+    const curUrl = String(window.location.href || '');
+    const title = String(document.title || '').trim();
+
+    const isVis = (el) => {
+      if (!el || el.nodeType !== 1 || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+      const win = el.ownerDocument?.defaultView || window;
+      const cs = win.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 || r.height > 0 || el.getClientRects().length > 0;
+    };
+
+    const findDeep = (root, s) => {
+      try {
+        const d = root.querySelector(s);
+        if (d && isVis(d)) return d;
+      } catch {
+        return { __badSelector: true };
+      }
+      for (const n of Array.from(root.querySelectorAll('*'))) {
+        if (n.shadowRoot) { const f = findDeep(n.shadowRoot, s); if (f) return f; }
+        if (n.tagName === 'IFRAME') {
+          try { if (n.contentDocument) { const f = findDeep(n.contentDocument, s); if (f) return f; } } catch {}
+        }
+      }
+      return null;
+    };
+
+    if (sel) {
+      const found = findDeep(document, sel);
+      if (found && found.__badSelector) return { error: 'Invalid wait --selector: ' + sel };
+      if (!found) return { matched: false, url: curUrl, title };
+    }
+    if (wantText) {
+      const bodyTxt = String(document.body?.innerText || document.body?.textContent || '');
+      if (!bodyTxt.toLowerCase().includes(wantText.toLowerCase())) {
+        return { matched: false, url: curUrl, title };
+      }
+    }
+    if (wantUrl) {
+      if (!curUrl.toLowerCase().includes(wantUrl.toLowerCase())) {
+        return { matched: false, url: curUrl, title };
+      }
+    }
+    return { matched: true, url: curUrl, title };
+  })()`;
+}
+
+export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_TIMEOUT_MS, preInspected = null } = {}) {
+  const info = isObj(preInspected) ? preInspected : await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
   if (isObj(info) && info.clicked === true && info.ok === true) {
     return info;
   }
   if (!isObj(info) || !info.ok) {
-    return { ok: false, error: info?.error || `Element not found for selector: ${selector}` };
+    return {
+      ok: false,
+      error: info?.error || `Element not found for selector: ${selector}`,
+      ...(info?.cross_origin_frames ? { cross_origin_frames: info.cross_origin_frames } : {}),
+    };
   }
   if (info.has_coords && Number.isFinite(info.x) && Number.isFinite(info.y)) {
     try {
@@ -1942,7 +2305,11 @@ export async function fillCdpSelector(client, selector, value, {
     return info;
   }
   if (!isObj(info) || !info.ok) {
-    return { ok: false, error: info?.error || `Element not found for selector: ${selector}` };
+    return {
+      ok: false,
+      error: info?.error || `Element not found for selector: ${selector}`,
+      ...(info?.cross_origin_frames ? { cross_origin_frames: info.cross_origin_frames } : {}),
+    };
   }
 
   // 1. <select>: match by option.value OR trimmed case-insensitive option.textContent via native setter + input/change
@@ -2151,9 +2518,17 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
     urlMatch: null,
     trigger: null,
     combobox: false,
+    fieldsOnly: false,
+    useStdin: false,
+    confirmSubmit: false,
+    launch: false,
+    waitSelector: null,
+    waitText: null,
+    waitUrl: null,
     jitterMinMs: null,
     jitterMaxMs: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutExplicit: false,
     newTab: false,
     noLaunch: false,
     json: Boolean(defaultJson),
@@ -2188,8 +2563,78 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
       parsed.noLaunch = true;
       continue;
     }
+    if (a === '--launch') {
+      parsed.launch = true;
+      continue;
+    }
     if (a === '--combobox') {
       parsed.combobox = true;
+      continue;
+    }
+    if (a === '--fields-only' || a === '--compact') {
+      parsed.fieldsOnly = true;
+      continue;
+    }
+    if (a === '--stdin' || a === '--value-stdin') {
+      parsed.useStdin = true;
+      continue;
+    }
+    if (a === '--confirm-submit') {
+      parsed.confirmSubmit = true;
+      continue;
+    }
+    if (a === '--selector') {
+      const next = args[++i];
+      if (!next) {
+        parsed.error = '--selector requires a CSS selector.';
+        return parsed;
+      }
+      parsed.waitSelector = next;
+      continue;
+    }
+    if (a.startsWith('--selector=')) {
+      const val = a.slice(11);
+      if (!val) {
+        parsed.error = '--selector= requires a CSS selector.';
+        return parsed;
+      }
+      parsed.waitSelector = val;
+      continue;
+    }
+    if (a === '--text') {
+      const next = args[++i];
+      if (!next) {
+        parsed.error = '--text requires a text substring.';
+        return parsed;
+      }
+      parsed.waitText = next;
+      continue;
+    }
+    if (a.startsWith('--text=')) {
+      const val = a.slice(7);
+      if (!val) {
+        parsed.error = '--text= requires a text substring.';
+        return parsed;
+      }
+      parsed.waitText = val;
+      continue;
+    }
+    if (a === '--url') {
+      const next = args[++i];
+      if (!next) {
+        parsed.error = '--url requires a URL substring.';
+        return parsed;
+      }
+      parsed.waitUrl = next;
+      continue;
+    }
+    if (a.startsWith('--url=')) {
+      const val = a.slice(6);
+      if (!val) {
+        parsed.error = '--url= requires a URL substring.';
+        return parsed;
+      }
+      parsed.waitUrl = val;
       continue;
     }
     if (a === '--url-match') {
@@ -2335,6 +2780,7 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
         return parsed;
       }
       parsed.timeoutMs = n;
+      parsed.timeoutExplicit = true;
       continue;
     }
     if (a.startsWith('--timeout=')) {
@@ -2345,6 +2791,7 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
         return parsed;
       }
       parsed.timeoutMs = n;
+      parsed.timeoutExplicit = true;
       continue;
     }
 
@@ -2379,9 +2826,13 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
   } else if (parsed.subcommand === 'eval' && !parsed.positionals[0]) {
     parsed.error = 'Usage: veycraft cdp eval <js> [--port <n>] [--target <id>] [--json]';
   } else if (parsed.subcommand === 'click' && !parsed.positionals[0]) {
-    parsed.error = 'Usage: veycraft cdp click <selector> [--port <n>] [--target <id>] [--json]';
-  } else if (parsed.subcommand === 'fill' && (parsed.positionals.length < 2)) {
-    parsed.error = 'Usage: veycraft cdp fill <selector> <value> [--port <n>] [--target <id>] [--json]';
+    parsed.error = 'Usage: veycraft cdp click <selector> [--confirm-submit] [--port <n>] [--target <id>] [--json]';
+  } else if (parsed.subcommand === 'fill' && (parsed.useStdin ? parsed.positionals.length < 1 : parsed.positionals.length < 2)) {
+    parsed.error = 'Usage: veycraft cdp fill <selector> <value> (or --value-stdin) [--port <n>] [--target <id>] [--json]';
+  } else if (parsed.subcommand === 'fill-many' && !parsed.useStdin && !parsed.positionals[0]) {
+    parsed.error = 'Usage: veycraft cdp fill-many \'<json>\' (or --stdin) [--port <n>] [--target <id>] [--json]';
+  } else if (parsed.subcommand === 'wait' && !parsed.waitSelector && !parsed.waitText && !parsed.waitUrl) {
+    parsed.error = 'Usage: veycraft cdp wait (--selector <css> | --text <str> | --url <str>) [--timeout <ms>] [--json]';
   } else if (parsed.subcommand === 'upload' && (parsed.trigger ? parsed.positionals.length < 1 : parsed.positionals.length < 2)) {
     parsed.error = 'Usage: veycraft cdp upload <selector> <filePath> [--trigger <buttonSelector>] [--port <n>] [--target <id>] [--json]';
   }
@@ -2397,14 +2848,16 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
 export function getCdpHelpLines() {
   return [
     'Veycraft Native Chrome DevTools Protocol (CDP) CLI (Zero-Dependency · 127.0.0.1 only):',
-    '  veycraft cdp status [--port 9222] [--no-launch] [--json]               Ensure Chrome CDP is running & list open tabs',
-    '  veycraft cdp login [url] [--port 9222] [--new-tab] [--json]            Reset stale CDP, launch Chrome directly for one-time sign-in (default: LinkedIn login)',
-    '  veycraft cdp close [--port 9222] [--json]                              Cleanly shut down active CDP Chrome (Browser.close) & unlock workspace/.chrome-profile',
+    '  veycraft cdp status [--port 9222] [--launch] [--json]                   Inspect CDP connection & open tabs (never launches Chrome unless --launch)',
+    '  veycraft cdp login [url] [--port 9222] [--new-tab] [--json]             Reset stale CDP, launch Chrome directly for one-time sign-in (default: LinkedIn login)',
+    '  veycraft cdp close [--port 9222] [--json]                               Cleanly shut down active CDP Chrome (Browser.close) & unlock workspace/.chrome-profile',
     '  veycraft cdp open <url> [--port 9222] [--new-tab] [--target <id>] [--url-match <s>] [--jitter-min <ms> --jitter-max <ms>] [--json]',
-    '  veycraft cdp snapshot [--max-chars 12000] [--port 9222] [--target <id>] [--url-match <s>] [--json] Extract clean visible text, links & interactive fields',
+    '  veycraft cdp snapshot [--fields-only] [--max-chars 12000] [--port 9222] [--target <id>] [--url-match <s>] [--json] Extract visible text, fields, buttons & iframes',
     '  veycraft cdp eval <js> [--port 9222] [--target <id>] [--url-match <s>] [--json] Evaluate JS expression on active tab & return serialized result',
-    '  veycraft cdp click <selector> [--port 9222] [--target <id>] [--url-match <s>] [--jitter-min <ms> --jitter-max <ms>] [--json] Trusted mouse click + new-tab detection',
-    '  veycraft cdp fill <selector> <value> [--combobox] [--port 9222] [--target <id>] [--url-match <s>] [--jitter-min <ms> --jitter-max <ms>] [--json]',
+    '  veycraft cdp click <selector> [--confirm-submit] [--port 9222] [--target <id>] [--url-match <s>] [--jitter-min <ms> --jitter-max <ms>] [--json]',
+    '  veycraft cdp fill <selector> <value|--value-stdin> [--combobox] [--port 9222] [--target <id>] [--url-match <s>] [--json]',
+    '  veycraft cdp fill-many [<json>|--stdin] [--port 9222] [--target <id>] [--url-match <s>] [--json] Single-session trusted multi-field fill + consolidated read-back',
+    '  veycraft cdp wait (--selector <css>|--text <s>|--url <s>) [--timeout 10000] [--port 9222] [--target <id>] [--json] Zero-token DOM/URL condition wait',
     '  veycraft cdp upload <selector> <filePath> [--trigger <btnSel>] [--port 9222] [--target <id>] [--url-match <s>] [--json] Attach local file via DOM.setFileInputFiles or File Chooser Interception',
     '',
     'Profile persistence: workspace/.chrome-profile/ (gitignored & excluded from npm pack).',
@@ -2490,6 +2943,9 @@ export async function runCdpCli(root, argv = [], {
   detectBrowserImpl = detectHeadlessBrowser,
   spawnImpl = spawn,
   isPortAvailableImpl = isLocalPortAvailable,
+  stdinText = null,
+  stdinStream = process.stdin,
+  sleepImpl = sleep,
 } = {}) {
   const parsed = parseCdpArgs(argv, { defaultJson });
   if (parsed.error) {
@@ -2521,12 +2977,19 @@ export async function runCdpCli(root, argv = [], {
     };
   }
 
-  const { port, portExplicit, targetId, urlMatch, trigger, combobox, jitterMinMs, jitterMaxMs, timeoutMs, maxChars, newTab, noLaunch } = parsed;
+  const {
+    port, portExplicit, targetId, urlMatch, trigger, combobox, fieldsOnly, useStdin, confirmSubmit, launch,
+    waitSelector, waitText, waitUrl, jitterMinMs, jitterMaxMs, timeoutMs, timeoutExplicit, maxChars, newTab, noLaunch,
+  } = parsed;
   const applyOptionalJitter = async () => {
     if (jitterMinMs === null && jitterMaxMs === null) return null;
     const min = jitterMinMs ?? jitterMaxMs ?? 0;
     const max = jitterMaxMs ?? jitterMinMs ?? min;
     return sleepHumanJitter(min, max);
+  };
+  const resolveStdinValue = async () => {
+    const raw = typeof stdinText === 'string' ? stdinText : await readAllStdinText(stdinStream);
+    return raw.replace(/\r?\n$/, '');
   };
 
   if (parsed.subcommand === 'close') {
@@ -2547,18 +3010,48 @@ export async function runCdpCli(root, argv = [], {
   }
 
   if (parsed.subcommand === 'status') {
-    const chrome = await ensureCdpChrome({
-      root,
-      port,
-      portExplicit,
-      home,
-      env,
-      platform,
-      launch: !noLaunch,
-      httpRequestImpl,
-      detectBrowserImpl,
-      spawnImpl,
-    });
+    const profileDir = resolveChromeProfileDir(root, { home });
+    let chrome = null;
+    try {
+      chrome = await ensureCdpChrome({
+        root,
+        port,
+        portExplicit,
+        home,
+        env,
+        platform,
+        launch: Boolean(launch && !noLaunch),
+        httpRequestImpl,
+        detectBrowserImpl,
+        spawnImpl,
+      });
+    } catch (err) {
+      if (!launch || noLaunch) {
+        const data = {
+          ok: true,
+          connected: false,
+          running: false,
+          launched: false,
+          host: CDP_HOST,
+          port,
+          profile_dir: profileDir,
+          tabs_count: 0,
+          tabs: [],
+          hint: `Run \`veycraft cdp open <url>\` or \`veycraft cdp login\` to launch Chrome CDP on ${CDP_HOST}:${port}.`,
+        };
+        return {
+          exitCode: 0,
+          json: parsed.json,
+          data,
+          lines: [
+            `CDP Status: not running on http://${CDP_HOST}:${port}`,
+            `Profile Dir: ${profileDir}`,
+            `Hint: ${data.hint}`,
+          ],
+        };
+      }
+      throw err;
+    }
     const activePort = chrome.port;
     const rawTargets = await fetchCdpJson(activePort, '/json/list', { timeoutMs: 4000, httpRequestImpl });
     const pageTargets = (Array.isArray(rawTargets) ? rawTargets : []).filter(t => isObj(t) && t.type === 'page');
@@ -2573,6 +3066,7 @@ export async function runCdpCli(root, argv = [], {
     const data = {
       ok: true,
       connected: true,
+      running: true,
       launched: chrome.launched,
       host: CDP_HOST,
       port: activePort,
@@ -2595,6 +3089,17 @@ export async function runCdpCli(root, argv = [], {
     const isLogin = parsed.subcommand === 'login';
     const rawUrl = parsed.positionals[0] || (isLogin ? DEFAULT_LOGIN_URL : '');
     const safeUrl = validateNavigationUrl(rawUrl, { cdpPort: port });
+    if (!isLogin) {
+      const cbCheck = checkWorkspaceCircuitBreaker(root, safeUrl, { home });
+      if (!cbCheck.ok) {
+        return {
+          exitCode: 1,
+          json: parsed.json,
+          data: { ok: false, blocked_by: 'circuit_breaker', platform: cbCheck.platform, cooldown_until: cbCheck.cooldown_until, error: cbCheck.error },
+          lines: [cbCheck.error],
+        };
+      }
+    }
 
     // In `cdp login`, close any stale/hidden CDP instance on that port first so Chrome launches fresh with a clean window.
     let closedStale = false;
@@ -2744,7 +3249,7 @@ export async function runCdpCli(root, argv = [], {
     });
     try {
       await client.send('Runtime.enable');
-      const snap = await evalInPage(client, buildSnapshotExpression(maxChars), { timeoutMs });
+      const snap = await evalInPage(client, buildSnapshotExpression(maxChars, { fieldsOnly }), { timeoutMs });
       const data = {
         ...(isObj(snap) ? snap : { ok: true, text: '' }),
         target_id: target.id || null,
@@ -2752,10 +3257,12 @@ export async function runCdpCli(root, argv = [], {
       const lines = [
         `URL:    ${data.url || ''}`,
         `Title:  ${data.title || '(untitled)'}`,
-        `Stats:  ${data.total_chars || 0} chars${data.truncated ? ` (truncated to ${maxChars})` : ''} · ${data.links_count || 0} links · ${data.fields_count || 0} fields · ${data.buttons_count || 0} buttons`,
+        `Stats:  ${data.fields_only ? 'fields-only' : `${data.total_chars || 0} chars${data.truncated ? ` (truncated to ${maxChars})` : ''} · ${data.links_count || 0} links`} · ${data.fields_count || 0} fields · ${data.buttons_count || 0} buttons${data.frames_count ? ` · ${data.frames_count} iframes` : ''}`,
         ...(data.auth_or_challenge_detected ? [`Warning: auth_or_challenge_detected=${data.auth_or_challenge_detected}`] : []),
-        '',
-        data.text || '',
+        ...(Array.isArray(data.frames) && data.frames.some(f => !f.same_origin)
+          ? [`Cross-Origin Iframes: ${data.frames.filter(f => !f.same_origin).map(f => f.src).join(', ')}`]
+          : []),
+        ...(data.text ? ['', data.text] : []),
       ];
       return { exitCode: 0, json: parsed.json, data, lines };
     } finally {
@@ -2821,8 +3328,65 @@ export async function runCdpCli(root, argv = [], {
     });
     try {
       await client.send('Runtime.enable');
+      const inspected = await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
+      if (!isObj(inspected) || !inspected.ok) {
+        const errMsg = inspected?.error || `Failed to click selector "${selector}".`;
+        return {
+          exitCode: 1,
+          json: parsed.json,
+          data: {
+            ok: false,
+            target_id: target.id || null,
+            selector,
+            error: errMsg,
+            ...(inspected?.cross_origin_frames ? { cross_origin_frames: inspected.cross_origin_frames } : {}),
+          },
+          lines: [errMsg],
+        };
+      }
+
+      // Enforce active workspace circuit-breaker cooldown before any click
+      const cbCheck = checkWorkspaceCircuitBreaker(root, inspected.url_before || target.url || '', { home });
+      if (!cbCheck.ok) {
+        return {
+          exitCode: 1,
+          json: parsed.json,
+          data: { ok: false, blocked_by: 'circuit_breaker', platform: cbCheck.platform, cooldown_until: cbCheck.cooldown_until, selector, error: cbCheck.error },
+          lines: [cbCheck.error],
+        };
+      }
+
+      // Enforce programmatic final-Submit gate (dry_run, caps, platform disabled, --confirm-submit / opt-in autopilot)
+      let submitAuth = null;
+      const isFinalSubmit = isLikelyFinalSubmitTarget(inspected, selector);
+      if (isFinalSubmit) {
+        const guard = evaluateCdpSubmitGuard(root, {
+          targetInfo: inspected,
+          selector,
+          confirmSubmit,
+          home,
+          sourceRoot: source,
+        });
+        if (!guard.ok) {
+          return {
+            exitCode: 1,
+            json: parsed.json,
+            data: {
+              ok: false,
+              blocked_by: guard.blocked_by,
+              selector,
+              button_text: inspected.text || null,
+              gate: guard.gate || null,
+              error: guard.error,
+            },
+            lines: [guard.error],
+          };
+        }
+        submitAuth = guard;
+      }
+
       const beforeTargets = await fetchCdpJson(chrome.port, '/json/list', { timeoutMs: 2500, httpRequestImpl }).catch(() => []);
-      const res = await clickCdpSelector(client, selector, { timeoutMs });
+      const res = await clickCdpSelector(client, selector, { timeoutMs, preInspected: inspected });
       if (!isObj(res) || !res.ok) {
         const errMsg = res?.error || `Failed to click selector "${selector}".`;
         return {
@@ -2832,14 +3396,30 @@ export async function runCdpCli(root, argv = [], {
           lines: [errMsg],
         };
       }
-      await sleep(200);
+      await sleepImpl(200);
       const afterTargets = await fetchCdpJson(chrome.port, '/json/list', { timeoutMs: 2500, httpRequestImpl }).catch(() => []);
       const newTabTarget = detectNewCdpTarget(beforeTargets, afterTargets, { port: chrome.port });
       const urlAfter = await evalInPage(client, 'String(window.location.href || "")', { timeoutMs: 5000 }).catch(() => res.url_before);
+
+      let receiptPath = null;
+      if (isFinalSubmit && submitAuth) {
+        receiptPath = writeSubmissionClickReceipt(root, {
+          clicked_at: new Date().toISOString(),
+          authorization: submitAuth.authorization,
+          platform: inferPlatformFromUrl(res.url_before || urlAfter),
+          selector,
+          button_text: res.text || inspected.text || null,
+          url_before: res.url_before || null,
+          url_after: urlAfter || null,
+          gate: submitAuth.gate || null,
+        }, { home });
+      }
+
       const data = {
         ...res,
         target_id: target.id || null,
         url_after: urlAfter,
+        ...(receiptPath ? { submission_receipt: receiptPath, authorization: submitAuth.authorization } : {}),
         ...(newTabTarget ? { new_tab_target_id: newTabTarget.id || null, new_tab_url: newTabTarget.url || '' } : {}),
         ...(jitter ? { jitter_delay_ms: jitter.delay_ms } : {}),
       };
@@ -2848,7 +3428,7 @@ export async function runCdpCli(root, argv = [], {
         json: parsed.json,
         data,
         lines: [
-          `Clicked <${data.tag}> (${selector})${data.text ? ` "${data.text}"` : ''}`,
+          `Clicked <${data.tag}> (${selector})${data.text ? ` "${data.text}"` : ''}${receiptPath ? ` [receipt: ${receiptPath}]` : ''}`,
           ...(newTabTarget ? [`New tab opened: ${newTabTarget.url || '(loading)'} (--target ${newTabTarget.id})`] : []),
         ],
       };
@@ -2859,7 +3439,7 @@ export async function runCdpCli(root, argv = [], {
 
   if (parsed.subcommand === 'fill') {
     const selector = parsed.positionals[0];
-    const value = parsed.positionals.slice(1).join(' ');
+    const value = useStdin ? await resolveStdinValue() : parsed.positionals.slice(1).join(' ');
     const jitter = await applyOptionalJitter();
     const { target, client } = await connectToActiveTarget({
       root,
@@ -2879,13 +3459,20 @@ export async function runCdpCli(root, argv = [], {
     });
     try {
       await client.send('Runtime.enable');
-      const res = await fillCdpSelector(client, selector, value, { timeoutMs, platform, combobox });
+      const res = await fillCdpSelector(client, selector, value, { timeoutMs, platform, combobox, sleepImpl });
       if (!isObj(res) || !res.ok) {
         const errMsg = res?.error || `Failed to fill selector "${selector}".`;
         return {
           exitCode: 1,
           json: parsed.json,
-          data: { ok: false, target_id: target.id || null, selector, error: errMsg, ...(res?.available_options ? { available_options: res.available_options } : {}) },
+          data: {
+            ok: false,
+            target_id: target.id || null,
+            selector,
+            error: errMsg,
+            ...(res?.available_options ? { available_options: res.available_options } : {}),
+            ...(res?.cross_origin_frames ? { cross_origin_frames: res.cross_origin_frames } : {}),
+          },
           lines: [errMsg],
         };
       }
@@ -2899,6 +3486,185 @@ export async function runCdpCli(root, argv = [], {
         json: parsed.json,
         data,
         lines: [`Filled <${data.tag}> (${selector}) -> read-back: ${JSON.stringify(data.read_back_value)}`],
+      };
+    } finally {
+      await client.close();
+    }
+  }
+
+  if (parsed.subcommand === 'fill-many') {
+    const rawPayload = useStdin ? await resolveStdinValue() : parsed.positionals.join(' ');
+    let entries;
+    try {
+      entries = parseFillManyInput(rawPayload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { exitCode: 1, json: parsed.json, data: { ok: false, error: msg }, lines: [msg] };
+    }
+
+    const HONEYPOT_SEL_RE = /honeypot|trap|bot[_-]?check|website_url_honeypot|hp[_-]?field/i;
+    const jitter = await applyOptionalJitter();
+    const { target, client } = await connectToActiveTarget({
+      root,
+      port,
+      portExplicit,
+      targetId,
+      urlMatch,
+      noLaunch,
+      timeoutMs,
+      home,
+      env,
+      platform,
+      httpRequestImpl,
+      WebSocketImpl,
+      detectBrowserImpl,
+      spawnImpl,
+    });
+    try {
+      await client.send('Runtime.enable');
+      const results = [];
+      const honeypotsSkipped = [];
+      let filledCount = 0;
+      let failedCount = 0;
+
+      for (const item of entries) {
+        if (HONEYPOT_SEL_RE.test(item.selector)) {
+          honeypotsSkipped.push(item.selector);
+          continue;
+        }
+        const res = await fillCdpSelector(client, item.selector, item.value, {
+          timeoutMs,
+          platform,
+          combobox: Boolean(combobox || item.combobox),
+          sleepImpl,
+        });
+        if (isObj(res) && res.ok) {
+          filledCount++;
+          results.push({
+            selector: item.selector,
+            ok: true,
+            tag: res.tag || null,
+            type: res.type || null,
+            method: res.method || null,
+            read_back_value: res.read_back_value,
+          });
+        } else {
+          failedCount++;
+          results.push({
+            selector: item.selector,
+            ok: false,
+            error: res?.error || `Failed to fill selector "${item.selector}".`,
+            ...(res?.cross_origin_frames ? { cross_origin_frames: res.cross_origin_frames } : {}),
+          });
+        }
+      }
+
+      const data = {
+        ok: failedCount === 0,
+        never_submitted: true,
+        target_id: target.id || null,
+        total_requested: entries.length,
+        filled_count: filledCount,
+        failed_count: failedCount,
+        honeypots_skipped: honeypotsSkipped,
+        results,
+        ...(jitter ? { jitter_delay_ms: jitter.delay_ms } : {}),
+      };
+      const lines = [
+        `Batch Fill Summary: ${filledCount} filled, ${failedCount} failed${honeypotsSkipped.length ? `, ${honeypotsSkipped.length} honeypot(s) skipped` : ''}`,
+        ...results.map(r => r.ok
+          ? `  [✓] ${r.selector} -> ${JSON.stringify(r.read_back_value)}`
+          : `  [✗] ${r.selector} -> ${r.error}`),
+      ];
+      return { exitCode: failedCount === 0 ? 0 : 1, json: parsed.json, data, lines };
+    } finally {
+      await client.close();
+    }
+  }
+
+  if (parsed.subcommand === 'wait') {
+    const waitBudgetMs = timeoutExplicit ? timeoutMs : 10000;
+    const pollIntervalMs = 120;
+    const { target, client } = await connectToActiveTarget({
+      root,
+      port,
+      portExplicit,
+      targetId,
+      urlMatch,
+      noLaunch,
+      timeoutMs: Math.max(timeoutMs, waitBudgetMs),
+      home,
+      env,
+      platform,
+      httpRequestImpl,
+      WebSocketImpl,
+      detectBrowserImpl,
+      spawnImpl,
+    });
+    try {
+      await client.send('Runtime.enable');
+      const expr = buildWaitConditionExpression({
+        selector: waitSelector,
+        text: waitText,
+        urlSubstr: waitUrl,
+      });
+      const started = Date.now();
+      let lastState = null;
+      while (true) {
+        const state = await evalInPage(client, expr, { timeoutMs: Math.min(waitBudgetMs, 5000) });
+        lastState = state;
+        if (isObj(state) && state.error) {
+          return {
+            exitCode: 1,
+            json: parsed.json,
+            data: { ok: false, matched: false, error: state.error, target_id: target.id || null },
+            lines: [state.error],
+          };
+        }
+        if (isObj(state) && state.matched === true) {
+          const elapsedMs = Date.now() - started;
+          const data = {
+            ok: true,
+            matched: true,
+            elapsed_ms: elapsedMs,
+            target_id: target.id || null,
+            url: state.url || '',
+            title: state.title || '',
+            conditions: {
+              ...(waitSelector ? { selector: waitSelector } : {}),
+              ...(waitText ? { text: waitText } : {}),
+              ...(waitUrl ? { url: waitUrl } : {}),
+            },
+          };
+          return {
+            exitCode: 0,
+            json: parsed.json,
+            data,
+            lines: [`Condition matched in ${elapsedMs}ms (${state.url || 'active tab'})`],
+          };
+        }
+        if (Date.now() - started >= waitBudgetMs) break;
+        await sleepImpl(pollIntervalMs);
+      }
+      const elapsedMs = Date.now() - started;
+      const errMsg = `Timed out after ${elapsedMs}ms waiting for condition (${[
+        waitSelector ? `selector="${waitSelector}"` : null,
+        waitText ? `text="${waitText}"` : null,
+        waitUrl ? `url="${waitUrl}"` : null,
+      ].filter(Boolean).join(', ')}).`;
+      return {
+        exitCode: 1,
+        json: parsed.json,
+        data: {
+          ok: false,
+          matched: false,
+          timed_out: true,
+          elapsed_ms: elapsedMs,
+          target_id: target.id || null,
+          url: lastState?.url || '',
+          error: errMsg,
+        },
+        lines: [errMsg],
       };
     } finally {
       await client.close();

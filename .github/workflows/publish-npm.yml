@@ -36,6 +36,7 @@ jobs:
         run: |
           node --check bin/cli.mjs
           node --check bin/profile-intelligence.mjs
+          node --check bin/cdp-ops.mjs
           node ./bin/cli.mjs eval --baseline
           node ./bin/cli.mjs eval --file evals/results/live-agent-eval-run.json
           node ./bin/cli.mjs eval --journeys

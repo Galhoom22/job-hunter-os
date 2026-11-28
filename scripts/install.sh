@@ -61,7 +61,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[veycraft] DRY RUN — no files will be created or modified."
   echo "  Repository:  ${REPO_URL}"
   echo "  Target Home: ${HOME_DIR}"
-  echo "  Actions:     clone/pull repo -> verify Node >= 18 -> run 'node ${HOME_DIR}/bin/cli.mjs init --global'"
+  echo "  Actions:     clone/pull repo -> verify Node >= 22 -> run 'node ${HOME_DIR}/bin/cli.mjs init --global'"
   echo "  Preserved:   ${HOME_DIR}/context/, ${HOME_DIR}/logs/, ${HOME_DIR}/browser-profile/, existing custom IDE rules"
   exit 0
 fi
@@ -75,8 +75,8 @@ fi
 
 if command -v node >/dev/null 2>&1; then
   NODE_MAJOR="$(node -p "Number(process.versions.node.split('.')[0])" 2>/dev/null || echo 0)"
-  if [ "$NODE_MAJOR" -lt 18 ]; then
-    echo "[veycraft] Error: Node.js >= 18 is required (found $(node -v)). Upgrade Node.js from https://nodejs.org/." >&2
+  if [ "$NODE_MAJOR" -lt 22 ]; then
+    echo "[veycraft] Error: Node.js >= 22 is required (found $(node -v)). Upgrade Node.js from https://nodejs.org/." >&2
     exit 1
   fi
 fi

@@ -186,13 +186,14 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'veycraft_get_skill',
     title: 'Veycraft Skill Playbook Reader',
-    description: 'Read the full Markdown playbook for an allowlisted Veycraft skill registered in skills/skills-manifest.json.',
+    description: 'Read an allowlisted Veycraft skill playbook (full Markdown or a single targeted heading section to save tokens) registered in skills/skills-manifest.json.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['name'],
       properties: {
         name: { type: 'string', minLength: 1, description: 'Exact skill name from skills/skills-manifest.json.' },
+        section: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional H2/H3 heading substring (e.g., "Step-by-Step" or "Anti-Patterns") to return only matching section(s).' },
       },
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -362,6 +363,7 @@ export function createMcpDispatcher({
           root: workspaceRoot,
           source: packageSource,
           home,
+          section: args.section || null,
         });
       default:
         throw new JsonRpcError(JSON_RPC_ERRORS.INVALID_PARAMS, `Unknown tool: ${name}`);

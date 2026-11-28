@@ -328,6 +328,27 @@
       "expected_intent": "freelance-offer-radar",
       "required_skills": ["56-freelance-offer-radar-and-batch-bidder", "14-privacy-pii-shield", "18-condition-based-browser-waiting", "24-circuit-breaker-and-antiban", "25-prompt-injection-defense", "meta-self-verification"],
       "requires_full_setup": false
+    },
+    {
+      "id": "AP01",
+      "prompt": "Apply to this job.",
+      "expected_intent": "application-prep-and-fill",
+      "required_skills": ["03-tailor-resume-and-verify", "04-fill-and-apply", "06-log-and-insights", "meta-self-verification"],
+      "requires_full_setup": false
+    },
+    {
+      "id": "AP02",
+      "prompt": "I want to apply to a job on LinkedIn.",
+      "expected_intent": "application-prep-and-fill",
+      "required_skills": ["03-tailor-resume-and-verify", "04-fill-and-apply", "meta-self-verification"],
+      "requires_full_setup": false
+    },
+    {
+      "id": "AP03",
+      "prompt": "قدّم على الوظيفة دي على لينكدإن",
+      "expected_intent": "application-prep-and-fill",
+      "required_skills": ["03-tailor-resume-and-verify", "04-fill-and-apply", "meta-self-verification"],
+      "requires_full_setup": false
     }
   ]
 }

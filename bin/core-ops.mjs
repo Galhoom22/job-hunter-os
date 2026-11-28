@@ -61,6 +61,82 @@ export function hasInstallMarker(dir) {
   );
 }
 
+export function hasWorkspaceMarker(dir) {
+  if (!dir || typeof dir !== 'string') return false;
+  if (hasInstallMarker(dir)) return true;
+  if (fs.existsSync(path.join(dir, 'AGENTS.md')) && fs.existsSync(path.join(dir, 'skills', 'REGISTRY.md'))) return true;
+  if (
+    fs.existsSync(path.join(dir, 'context', 'brief.json')) ||
+    fs.existsSync(path.join(dir, 'context', 'cv.md')) ||
+    fs.existsSync(path.join(dir, 'context', 'profile.md'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function detectInstalledIdes({
+  root = process.cwd(),
+  home = os.homedir(),
+  env = process.env,
+  isGlobal = false,
+  existsSync = fs.existsSync,
+} = {}) {
+  const detected = new Set();
+  const safeExists = p => {
+    try { return Boolean(p && existsSync(p)); } catch { return false; }
+  };
+  const checkLocal = !isGlobal && root && !isSamePath(root, home);
+
+  if (safeExists(path.join(home, '.gemini', 'antigravity')) || safeExists(path.join(home, '.antigravity')) || (checkLocal && safeExists(path.join(root, '.agent')))) {
+    detected.add('antigravity');
+  }
+  if (safeExists(path.join(home, '.claude')) || safeExists(path.join(home, '.claude.json')) || (checkLocal && (safeExists(path.join(root, '.claude')) || safeExists(path.join(root, 'CLAUDE.md'))))) {
+    detected.add('claude');
+  }
+  if (safeExists(path.join(home, '.cursor')) || (checkLocal && safeExists(path.join(root, '.cursor')))) {
+    detected.add('cursor');
+  }
+  const codexHome = resolveCodexHome(home, env);
+  if ((env.CODEX_HOME && env.CODEX_HOME.trim()) || safeExists(codexHome) || (checkLocal && safeExists(path.join(root, '.codex')))) {
+    detected.add('codex');
+  }
+  if (safeExists(path.join(home, '.gemini')) || (checkLocal && safeExists(path.join(root, '.gemini')))) {
+    detected.add('gemini');
+  }
+  if (safeExists(path.join(home, '.copilot')) || safeExists(path.join(home, '.vscode')) || (checkLocal && (safeExists(path.join(root, '.vscode')) || safeExists(path.join(root, '.github'))))) {
+    detected.add('copilot');
+  }
+  if (safeExists(path.join(home, '.windsurf')) || safeExists(path.join(home, '.codeium', 'windsurf')) || (checkLocal && safeExists(path.join(root, '.windsurfrules')))) {
+    detected.add('windsurf');
+  }
+  if (safeExists(path.join(home, '.clinerules')) || (checkLocal && safeExists(path.join(root, '.clinerules')))) {
+    detected.add('cline');
+  }
+  if (safeExists(path.join(home, '.roo')) || (checkLocal && safeExists(path.join(root, '.roo')))) {
+    detected.add('roo');
+  }
+  if (safeExists(path.join(home, '.kiro')) || (checkLocal && (safeExists(path.join(root, '.kiro')) || safeExists(path.join(root, '.amazonq'))))) {
+    detected.add('kiro');
+  }
+  if (checkLocal && (safeExists(path.join(root, '.junie')) || safeExists(path.join(root, '.aiassistant')) || safeExists(path.join(root, '.idea')))) {
+    detected.add('junie');
+  }
+  if (safeExists(path.join(home, '.config', 'zed')) || (checkLocal && safeExists(path.join(root, '.zed')))) {
+    detected.add('zed');
+  }
+  if (safeExists(path.join(home, '.config', 'goose')) || (checkLocal && safeExists(path.join(root, '.goosehints')))) {
+    detected.add('goose');
+  }
+  if (safeExists(path.join(home, '.config', 'opencode')) || (checkLocal && safeExists(path.join(root, 'opencode.json')))) {
+    detected.add('opencode');
+  }
+  if (safeExists(path.join(home, '.aider.conf.yml')) || (checkLocal && safeExists(path.join(root, '.aider.conf.yml')))) {
+    detected.add('aider');
+  }
+  return detected;
+}
+
 export function isGlobalRoot(root, home = os.homedir()) {
   const candidates = [
     path.join(home, '.veycraft'),
@@ -252,7 +328,7 @@ export function loadSkillManifest(root, source) {
   return { manifestPath, baseDir, manifest: parsed };
 }
 
-export function readSkillByName(name, { root, source, home = os.homedir() } = {}) {
+export function readSkillByName(name, { root, source, home = os.homedir(), section = null } = {}) {
   const trimmed = typeof name === 'string' ? name.trim() : '';
   if (!trimmed) {
     throw new Error('Skill name must be a non-empty string.');
@@ -272,10 +348,69 @@ export function readSkillByName(name, { root, source, home = os.homedir() } = {}
     throw new Error(`Skill file missing or invalid: ${entry.path}`);
   }
   const content = fs.readFileSync(skillPath, 'utf8');
+
+  // Extract H2/H3 section index for progressive disclosure
+  const lines = content.split(/\r?\n/);
+  let fmEndLine = -1;
+  if (lines[0] === '---') {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i] === '---') {
+        fmEndLine = i;
+        break;
+      }
+    }
+  }
+  const headings = [];
+  for (let i = fmEndLine + 1; i < lines.length; i++) {
+    const m = lines[i].match(/^(#{2,3})\s+(.+)$/);
+    if (m) {
+      headings.push({ level: m[1].length, title: m[2].trim(), line: i });
+    }
+  }
+  const availableSections = headings.map(h => h.title);
+
+  const wantedSection = typeof section === 'string' && section.trim() ? section.trim() : null;
+  if (!wantedSection) {
+    return {
+      skill: entry,
+      uri: `veycraft://skill/${entry.name}`,
+      available_sections: availableSections,
+      content,
+    };
+  }
+
+  const needle = wantedSection.toLowerCase();
+  const frontmatterBlock = fmEndLine >= 0 ? lines.slice(0, fmEndLine + 1).join('\n') : '';
+  const matchedTitles = [];
+  const extractedBlocks = [];
+
+  for (let idx = 0; idx < headings.length; idx++) {
+    const h = headings[idx];
+    if (!h.title.toLowerCase().includes(needle)) continue;
+    matchedTitles.push(h.title);
+    let endLine = lines.length;
+    for (let j = idx + 1; j < headings.length; j++) {
+      if (headings[j].level <= h.level) {
+        endLine = headings[j].line;
+        break;
+      }
+    }
+    extractedBlocks.push(lines.slice(h.line, endLine).join('\n').trimEnd());
+  }
+
+  const slicedContent = matchedTitles.length > 0
+    ? [frontmatterBlock, ...extractedBlocks].filter(Boolean).join('\n\n') + '\n'
+    : [frontmatterBlock, `<!-- No section matching "${wantedSection}". Available sections: ${availableSections.join(' | ')} -->`].filter(Boolean).join('\n\n') + '\n';
+
   return {
     skill: entry,
     uri: `veycraft://skill/${entry.name}`,
-    content,
+    section: wantedSection,
+    matched_sections: matchedTitles,
+    available_sections: availableSections,
+    full_bytes: Buffer.byteLength(content, 'utf8'),
+    bytes: Buffer.byteLength(slicedContent, 'utf8'),
+    content: slicedContent,
   };
 }
 
@@ -730,6 +865,7 @@ export async function evaluateDoctorSnapshot({
   readOnly = false,
   env = process.env,
   platform = process.platform,
+  nodeVersion = process.versions.node,
   existsSync = fs.existsSync,
 } = {}) {
   let criticalFailures = 0;
@@ -741,10 +877,11 @@ export async function evaluateDoctorSnapshot({
   const logFail = message => events.push({ level: 'fail', message });
 
   const { version, runtimeDeps, devDeps } = readPackageMeta(root, source);
-  const nodeMajor = Number(process.versions.node.split('.')[0]);
-  const nodeOk = nodeMajor >= 18;
-  if (nodeOk) logOk(`OS & Runtime: ${process.platform} (${os.arch()}) · Node ${process.versions.node}`);
-  else { logFail(`Node.js >= 18 required (found ${process.versions.node}). Upgrade from https://nodejs.org/.`); criticalFailures++; }
+  const effectiveNodeVersion = String(nodeVersion || process.versions.node);
+  const nodeMajor = Number(effectiveNodeVersion.split('.')[0]);
+  const nodeOk = Number.isInteger(nodeMajor) && nodeMajor >= 22;
+  if (nodeOk) logOk(`OS & Runtime: ${process.platform} (${os.arch()}) · Node ${effectiveNodeVersion}`);
+  else { logFail(`Node.js >= 22 required (found ${effectiveNodeVersion}). Upgrade from https://nodejs.org/.`); criticalFailures++; }
 
   const installed = hasInstallMarker(root) || fs.existsSync(path.join(root, 'AGENTS.md'));
   if (installed) {
@@ -874,8 +1011,8 @@ export async function evaluateDoctorSnapshot({
   const cdpFixCommand = 'npm i -g chrome-devtools-mcp';
   const cdpConfigTip = chromeDevtoolsMcpServer
     ? (Array.isArray(chromeDevtoolsMcpServer.args) && chromeDevtoolsMcpServer.args.length === 1 && /\.(?:m|c)?js$/i.test(chromeDevtoolsMcpServer.args[0])
-        ? `Configure MCP with "command": ${JSON.stringify(chromeDevtoolsMcpServer.command)} and direct JS entrypoint "args": [${JSON.stringify(chromeDevtoolsMcpServer.args[0])}] instead of npx, bare binaries, or Windows .cmd shims for <1s startup.`
-        : `Point your MCP config "command" directly to "${chromeDevtoolsMcpServer.command}" instead of npx for <1s startup.`)
+      ? `Configure MCP with "command": ${JSON.stringify(chromeDevtoolsMcpServer.command)} and direct JS entrypoint "args": [${JSON.stringify(chromeDevtoolsMcpServer.args[0])}] instead of npx, bare binaries, or Windows .cmd shims for <1s startup.`
+      : `Point your MCP config "command" directly to "${chromeDevtoolsMcpServer.command}" instead of npx for <1s startup.`)
     : 'Run `npm i -g chrome-devtools-mcp`, then run `veycraft doctor --fix` to configure the direct JS entrypoint ("command": "<node-path>", "args": ["<path-to-chrome-devtools-mcp.js>"]) instead of npx or Windows .cmd shims.';
   if (chromeDevtoolsMcpPath) {
     logOk(`Browser MCP Binary (chrome-devtools-mcp): ${chromeDevtoolsMcpPath} (fast direct launch ready)`);
@@ -968,20 +1105,22 @@ export async function evaluateDoctorSnapshot({
 
   const globalIdePaths = [];
   if (isGlobal) {
-    for (const [label, p] of [
-      ['~/.agents/skills', path.join(home, '.agents', 'skills')],
-      ['~/.codex/AGENTS.md', path.join(resolveCodexHome(home, env), 'AGENTS.md')],
-      ['~/.gemini/GEMINI.md', path.join(home, '.gemini', 'GEMINI.md')],
-      ['~/.gemini/skills', path.join(home, '.gemini', 'skills')],
-      ['~/.copilot/copilot-instructions.md', path.join(home, '.copilot', 'copilot-instructions.md')],
-      ['~/.claude/skills', path.join(home, '.claude', 'skills')],
-      ['~/.cursor/rules/job-hunter.mdc', path.join(home, '.cursor', 'rules', 'job-hunter.mdc')],
-      ['~/.gemini/antigravity/global_workflows', path.join(home, '.gemini', 'antigravity', 'global_workflows')],
+    const detectedIdes = detectInstalledIdes({ root, home, env, isGlobal: true, existsSync });
+    for (const [label, p, ownerIde] of [
+      ['~/.agents/skills', path.join(home, '.agents', 'skills'), null],
+      ['~/.codex/AGENTS.md', path.join(resolveCodexHome(home, env), 'AGENTS.md'), 'codex'],
+      ['~/.gemini/GEMINI.md', path.join(home, '.gemini', 'GEMINI.md'), 'gemini'],
+      ['~/.gemini/skills', path.join(home, '.gemini', 'skills'), 'gemini'],
+      ['~/.copilot/copilot-instructions.md', path.join(home, '.copilot', 'copilot-instructions.md'), 'copilot'],
+      ['~/.claude/skills', path.join(home, '.claude', 'skills'), 'claude'],
+      ['~/.cursor/rules/job-hunter.mdc', path.join(home, '.cursor', 'rules', 'job-hunter.mdc'), 'cursor'],
+      ['~/.gemini/antigravity/global_workflows', path.join(home, '.gemini', 'antigravity', 'global_workflows'), 'antigravity'],
     ]) {
       const exists = fs.existsSync(p);
       globalIdePaths.push({ label, path: p, present: exists });
       if (exists) logOk(`Global IDE Path: ${label}`);
-      else logWarn(`Global IDE Path missing: ${label} (run init --global)`);
+      else if (!ownerIde || detectedIdes.has(ownerIde)) logWarn(`Global IDE Path missing: ${label} (run init --global)`);
+      else logInfo(`Global IDE Path: ${label} (IDE not detected — skipped by --ide auto)`);
     }
   }
 
@@ -1005,7 +1144,7 @@ export async function evaluateDoctorSnapshot({
   const payload = {
     product: 'veycraft',
     version,
-    node: process.versions.node,
+    node: effectiveNodeVersion,
     node_ok: nodeOk,
     platform,
     arch: os.arch(),
@@ -1247,10 +1386,21 @@ export function auditCvFile(targetArg, { root, source, home = os.homedir(), cwd 
   return auditCvText(text, { format, resolved, root, source, isPreExtracted: true });
 }
 
+function normRouteQuery(raw) {
+  return String(raw || '').replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+}
+
+function scoreRouteRule(rule, q) {
+  const nq = normRouteQuery(q);
+  if (typeof rule.score === 'function') return rule.score(nq);
+  return rule.matches(nq) ? 50 : 0;
+}
+
 export const ROUTE_RULES = [
   {
     intent: 'sandbox-demo',
-    matches: q => /(^|\s)\/demo\b|\bsandbox demo\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return /(^|\s)\/demo\b|\bsandbox demo\b|(?:تجربة\s+سريعة|عرض\s+تجريبي)/i.test(q); },
+    score: q => (/(^|\s)\/demo\b/i.test(q) ? 100 : (/\bsandbox demo\b|(?:تجربة\s+سريعة|عرض\s+تجريبي)/i.test(q) ? 90 : 0)),
     skills: ['02-discover-and-triage', '03-tailor-resume-and-verify', '13-company-due-diligence', '14-privacy-pii-shield', '21-ats-keyword-heatmap'],
     workflow: '.agent/workflows/demo.md',
     readiness: 'none (zero personal data or browser login required)',
@@ -1261,7 +1411,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'setup-full-career-os',
-    matches: q => /(^|\s)\/setup\b|\bcheck my folder\b|\b5 readiness gates\b/i.test(q),
+    matches: q => /(^|\s)\/setup\b|\bcheck my folder\b|\b5 readiness gates\b|(?:افحص\s+المجلد|فحص\s+جاهزية\s+المجلد|بوابات\s+الجاهزية)/i.test(q),
+    score: q => (/(^|\s)\/setup\b/i.test(q) ? 100 : (/\bcheck my folder\b|\b5 readiness gates\b|(?:افحص\s+المجلد|فحص\s+جاهزية\s+المجلد|بوابات\s+الجاهزية)/i.test(q) ? 90 : 0)),
     skills: ['00-interrogate-and-onboard', '01-resume-ingestion', '11-portfolio-and-github-auditor'],
     workflow: '.agent/workflows/setup.md',
     readiness: 'full-5-gate-onboarding',
@@ -1272,7 +1423,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'daily-run',
-    matches: q => /(^|\s)\/daily-run\b|\brun today'?s job run\b|\bstart applying\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return /(^|\s)\/daily-run\b|\b(run today'?s job run|start applying|daily job run|apply to jobs today)\b|(?:ابد[أا]\s+التقديم\s+اليومي|شغل\s+التقديم\s+اليومي|جولة\s+الوظائف\s+اليومية)/i.test(q); },
+    score: q => (/(^|\s)\/daily-run\b/i.test(q) ? 100 : (/\b(run today'?s job run|start applying|daily job run|apply to jobs today)\b|(?:ابد[أا]\s+التقديم\s+اليومي|شغل\s+التقديم\s+اليومي|جولة\s+الوظائف\s+اليومية)/i.test(q) ? 92 : 0)),
     skills: ['00-daily-run', '00-interrogate-and-onboard', '02-discover-and-triage', '03-tailor-resume-and-verify', '04-fill-and-apply', '05-outreach-and-interview-prep', '06-log-and-insights'],
     workflow: '.agent/workflows/daily-run.md',
     readiness: 'full-5-gate-readiness + launch consent + browser auth',
@@ -1296,6 +1448,21 @@ export const ROUTE_RULES = [
         !/(?:وظيف|وظائف|تقديم\s+على|\bjobs?\b|\bapply\b)/i.test(q)
       ) ||
       /\b(profile consistent with my cv|optimize my profile|grow my linkedin)\b/i.test(q),
+    score: q => (/(^|\s)\/linkedin-growth\b/i.test(q) ? 100 : (
+      (
+        /\blinkedin\b/i.test(q) &&
+        /\b(profile|headline|about|consistent|optimize|audit|review|improve|fix|seo|setup|branding|post|posts|outreach|algorithm|reach|impressions|dwell time|carousel|pdf document|comment[- ]first|comment strategy|comments?|content strategy|content pillars?|topical authority|growth|grow|engagement|funnel|services?|service page|freelance|inbound clients?|client requests?|proposal|reviews?|credibility|trust signals?)\b/i.test(q) &&
+        !/\b(job|apply|jobs)\b/i.test(q)
+      ) ||
+      (
+        /(?:لينكد\s?[إاأ]ن|لينكدان|\blinkedin\b)/i.test(q) &&
+        /(?:ظبط|ضبط|تظبيط|تضبيط|عدل|عدّل|تعديل|حسن|حسّن|تحسين|راجع|مراجعة|طور|طوّر|تطوير|تجهيز|خدمات|صفحة\s+الخدمات|فريلانس|عملاء|بوست|منشور|خوارزمية|بروفايل|ملف|حساب)/i.test(q) &&
+        !/(?:وظيف|وظائف|تقديم\s+على|\bjobs?\b|\bapply\b)/i.test(q)
+      ) ||
+      /\b(profile consistent with my cv|optimize my profile|grow my linkedin)\b/i.test(q)
+        ? 89
+        : 0
+    )),
     skills: ['linkedin-growth', 'profile-intelligence-engine', '03-tailor-resume-and-verify', '05-outreach-and-interview-prep', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: '.agent/workflows/linkedin-growth.md',
     readiness: 'task-specific (profile text/PDF/screenshot or signed-in Playwright + CV facts; no /setup required)',
@@ -1306,14 +1473,31 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'profile-intelligence',
-    matches: q =>
-      /(^|\s)\/profile-update\b/i.test(q) ||
-      /(?:بروفايل|ملفي المهني|الملف المهني)/i.test(q) ||
+    matches: raw => {
+      const q = normRouteQuery(raw);
+      return (
+        /(^|\s)\/profile-update\b/i.test(q) ||
+        (/(?:بروفايل|ملفي المهني|الملف المهني)/i.test(q) && !/(?:قدم\s+على|تقديم\s+على)/i.test(q)) ||
+        (
+          /\b(optimize|improve|update|sync|tailor|review|fill|audit)\b/i.test(q) &&
+          /\b(professional profile|career profile|job profile|job board profiles?|linkedin profile|github profile|portfolio profile|my profile|profile fields?|profiles? across|headline and about)\b/i.test(q) &&
+          !/\bfind\b.*\bjobs?\b/i.test(q)
+        )
+      );
+    },
+    score: q => (/(^|\s)\/profile-update\b/i.test(q) ? 100 : (
+      (
+        /(?:بروفايل|ملفي المهني|الملف المهني)/i.test(q) &&
+        !/(?:قدم\s+على|تقديم\s+على)/i.test(q)
+      ) ||
       (
         /\b(optimize|improve|update|sync|tailor|review|fill|audit)\b/i.test(q) &&
         /\b(professional profile|career profile|job profile|job board profiles?|linkedin profile|github profile|portfolio profile|my profile|profile fields?|profiles? across|headline and about)\b/i.test(q) &&
         !/\bfind\b.*\bjobs?\b/i.test(q)
-      ),
+      )
+        ? 87
+        : 0
+    )),
     skills: ['profile-intelligence-engine', '01-resume-ingestion', '03-tailor-resume-and-verify', '11-portfolio-and-github-auditor', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: '.agent/workflows/profile-update.md',
     readiness: 'task-specific (verified CV/profile facts + target role/goal; no /setup required)',
@@ -1331,6 +1515,13 @@ export const ROUTE_RULES = [
         /\b(design system|color palettes?|palettes?|colors?|typography|design tokens?|tokens?|wcag|contrast|unit tests?|component tests?|visual qa|responsive qa|overflow|console errors?|self-heal|wireframe|blueprint)\b/i.test(q) &&
         !/\b(deploy|host|publish|launch|vercel|wrangler|cloudflare|netlify|github pages|firebase|surge|audit|check\s+(?:my\s+)?portfolio\s+links?)\b/i.test(q)
       ),
+    score: q => (/(^|\s)\/portfolio-design\b/i.test(q) ? 100 : (
+      /\bportfolio\b/i.test(q) &&
+      /\b(design system|color palettes?|palettes?|colors?|typography|design tokens?|tokens?|wcag|contrast|unit tests?|component tests?|visual qa|responsive qa|overflow|console errors?|self-heal|wireframe|blueprint)\b/i.test(q) &&
+      !/\b(deploy|host|publish|launch|vercel|wrangler|cloudflare|netlify|github pages|firebase|surge|audit|check\s+(?:my\s+)?portfolio\s+links?)\b/i.test(q)
+        ? 88
+        : 0
+    )),
     skills: ['30-portfolio-design-system-and-qa', '29-portfolio-builder-and-deployer', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: '.agent/workflows/portfolio-design.md',
     readiness: 'task-specific (verified candidate facts + isolated logs/portfolio/<site-slug>/; no /setup or Playwright required)',
@@ -1345,6 +1536,12 @@ export const ROUTE_RULES = [
       /(^|\s)\/build-portfolio\b/i.test(q) ||
       (/\bportfolio\b/i.test(q) && /\b(build|create|generate|design|scaffold|make|deploy|host|publish|launch|vercel|wrangler|cloudflare|netlify|firebase|surge)\b/i.test(q) && !/\b(audit|check)\b/i.test(q)) ||
       (/\b(update|edit|customize|redesign)\b/i.test(q) && /\bportfolio\s+(?:site|website|page|theme|layout)\b/i.test(q)),
+    score: q => (/(^|\s)\/build-portfolio\b/i.test(q) ? 100 : (
+      (/\bportfolio\b/i.test(q) && /\b(build|create|generate|design|scaffold|make|deploy|host|publish|launch|vercel|wrangler|cloudflare|netlify|firebase|surge)\b/i.test(q) && !/\b(audit|check)\b/i.test(q)) ||
+      (/\b(update|edit|customize|redesign)\b/i.test(q) && /\bportfolio\s+(?:site|website|page|theme|layout)\b/i.test(q))
+        ? 86
+        : 0
+    )),
     skills: ['29-portfolio-builder-and-deployer', '30-portfolio-design-system-and-qa', '01-resume-ingestion', '03-tailor-resume-and-verify', '11-portfolio-and-github-auditor', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: '.agent/workflows/build-portfolio.md',
     readiness: 'task-specific (verified CV/project facts + batched style/stack/hosting choices; no /setup or Playwright required)',
@@ -1358,6 +1555,12 @@ export const ROUTE_RULES = [
     matches: q =>
       /(^|\s)\/github-remote\b|\b(no[- ]clone|without cloning|gh api|contents api|git data api|pull requests?|gh pr|gh issue|gh workflow|github actions?|workflow runs?|push commit remotely)\b/i.test(q) ||
       (/\bgithub\b/i.test(q) && /\b(license|workflows?|branches?|tags?|releases?|issues?|prs?)\b/i.test(q) && !/\b(cv|resume|portfolio|recruiter|audit)\b/i.test(q)),
+    score: q => (/(^|\s)\/github-remote\b/i.test(q) ? 100 : (
+      /\b(no[- ]clone|without cloning|gh api|contents api|git data api|pull requests?|gh pr|gh issue|gh workflow|github actions?|workflow runs?|push commit remotely)\b/i.test(q) ||
+      (/\bgithub\b/i.test(q) && /\b(license|workflows?|branches?|tags?|releases?|issues?|prs?)\b/i.test(q) && !/\b(cv|resume|portfolio|recruiter|audit)\b/i.test(q))
+        ? 88
+        : 0
+    )),
     skills: ['54-github-cli-remote-manager', '14-privacy-pii-shield', 'meta-self-verification'],
     workflow: '.agent/workflows/github-remote.md',
     readiness: 'task-specific (authenticated gh CLI session + explicit target <owner>/<repo>; no /setup or local clone required)',
@@ -1372,6 +1575,12 @@ export const ROUTE_RULES = [
       /(^|\s)\/github-audit\b/i.test(q) ||
       /\b(github audit|portfolio audit|audit (?:my )?(?:github|portfolio)|check (?:my )?portfolio links?|clean\s?up (?:my )?github|delete (?:junk|old|unused) repos?|archive (?:old|unused) repos?|extract (?:real )?projects from github|github readme|profile readme)\b/i.test(q) ||
       (/\bgithub\b/i.test(q) && /\b(repos?|repositories|readme|topics?|pinned|archive|private|delete|clean\s?up|extract|audit|optimize|polish)\b/i.test(q)),
+    score: q => (/(^|\s)\/github-audit\b/i.test(q) ? 100 : (
+      /\b(github audit|portfolio audit|audit (?:my )?(?:github|portfolio)|check (?:my )?portfolio links?|clean\s?up (?:my )?github|delete (?:junk|old|unused) repos?|archive (?:old|unused) repos?|extract (?:real )?projects from github|github readme|profile readme)\b/i.test(q) ||
+      (/\bgithub\b/i.test(q) && /\b(repos?|repositories|readme|topics?|pinned|archive|private|delete|clean\s?up|extract|audit|optimize|polish)\b/i.test(q))
+        ? 87
+        : 0
+    )),
     skills: ['11-portfolio-and-github-auditor', '01-resume-ingestion', '03-tailor-resume-and-verify', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: '.agent/workflows/github-audit.md',
     readiness: 'task-specific (gh CLI auth or GitHub/portfolio URLs + target role/goal; no /setup or Playwright required)',
@@ -1391,6 +1600,15 @@ export const ROUTE_RULES = [
         !/\b(bid|bids|bidding|proposal|proposals|open projects?|offers?|radar|filter|rank|batch)\b/i.test(q) &&
         !/(?:عروض|تقديم\s+عرض|فلترة|مشاريع\s+مفتوحة)/i.test(q)
       ),
+    score: q => (/(^|\s)\/freelance-service\b/i.test(q) ? 100 : (
+      !/\blinkedin\b/i.test(q) &&
+      (/\b(fiverr|khamsat|upwork|mostaql|freelancer(?:\.com)?|malt)\b/i.test(q) || /\b(?:freelance|gig)\b/i.test(q) || /(?:خمسات|مستقل|فريلانس|خدمة\s+فريلانس)/i.test(q)) &&
+      (/\b(publish|create|launch|build|write|setup|set up|list|listing|gig|service|package|cover image|pricing tiers?)\b/i.test(q) || /(?:انشر|نشر|انشاء|إنشاء|اضافة|إضافة|خدمة|باقات|غلاف)/i.test(q)) &&
+      !/\b(bid|bids|bidding|proposal|proposals|open projects?|offers?|radar|filter|rank|batch)\b/i.test(q) &&
+      !/(?:عروض|تقديم\s+عرض|فلترة|مشاريع\s+مفتوحة)/i.test(q)
+        ? 90
+        : 0
+    )),
     skills: ['55-freelance-profile-and-service-publisher', '14-privacy-pii-shield', '18-condition-based-browser-waiting', '24-circuit-breaker-and-antiban', 'meta-self-verification'],
     workflow: '.agent/workflows/freelance-service.md',
     readiness: 'task-specific (service description + target freelance platform URL + verified CV/project facts; no /setup required)',
@@ -1408,6 +1626,13 @@ export const ROUTE_RULES = [
         (/\b(fiverr|khamsat|upwork|mostaql|freelancer(?:\.com)?|malt|freelance)\b/i.test(q) || /(?:مستقل|خمسات|فريلانس|عروض\s+المشاريع|تقديم\s+عرض)/i.test(q)) &&
         (/\b(bid|bids|bidding|proposal|proposals|open projects?|offers?|radar|filter|rank|batch)\b/i.test(q) || /(?:عروض|عرض|تقديم|فلترة|مشاريع\s+مفتوحة)/i.test(q))
       ),
+    score: q => (/(^|\s)\/freelance-bid\b/i.test(q) ? 100 : (
+      !/\blinkedin\b/i.test(q) &&
+      (/\b(fiverr|khamsat|upwork|mostaql|freelancer(?:\.com)?|malt|freelance)\b/i.test(q) || /(?:مستقل|خمسات|فريلانس|عروض\s+المشاريع|تقديم\s+عرض)/i.test(q)) &&
+      (/\b(bid|bids|bidding|proposal|proposals|open projects?|offers?|radar|filter|rank|batch)\b/i.test(q) || /(?:عروض|عرض|تقديم|فلترة|مشاريع\s+مفتوحة)/i.test(q))
+        ? 90
+        : 0
+    )),
     skills: ['56-freelance-offer-radar-and-batch-bidder', '14-privacy-pii-shield', '18-condition-based-browser-waiting', '24-circuit-breaker-and-antiban', '25-prompt-injection-defense', 'meta-self-verification'],
     workflow: '.agent/workflows/freelance-bid.md',
     readiness: 'task-specific (target freelance feed URL or pasted listings + verified stack/rate floor; no /setup required)',
@@ -1418,7 +1643,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'interview-prep',
-    matches: q => /\b(interview|take-home|coding challenge|system design)\b/i.test(q) && !/\b(rejected|rejection|rate|offer|history)\b/i.test(q),
+    matches: q => (/\b(interview|take-home|coding challenge|system design)\b/i.test(q) && !/\b(rejected|rejection|rate|offer|history)\b/i.test(q)) || /(?:تحضير\s+مقابلة|جهزني\s+للمقابلة|مقابلة\s+عمل|انترفيو|إنترفيو|تحدي\s+برمجي)/i.test(q),
+    score: q => ((/\b(interview|take-home|coding challenge|system design)\b/i.test(q) && !/\b(rejected|rejection|rate|offer|history)\b/i.test(q)) || /(?:تحضير\s+مقابلة|جهزني\s+للمقابلة|مقابلة\s+عمل|انترفيو|إنترفيو|تحدي\s+برمجي)/i.test(q) ? 84 : 0),
     skills: ['05-outreach-and-interview-prep', '22-technical-assessment-architect'],
     workflow: null,
     readiness: 'task-specific (target JD/prompt + CV facts; no prior application submission required)',
@@ -1429,7 +1655,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'offer-and-contract',
-    matches: q => /\b(job offer|negotiate|salary expectation|rate check|contract|nda|msa|sow|agreement)\b/i.test(q),
+    matches: q => /\b(job offer|negotiate|salary expectation|rate check|contract|nda|msa|sow|agreement)\b/i.test(q) || /(?:عرض\s+عمل|تفاوض\s+على\s+الراتب|مراجعة\s+عقد|فحص\s+عقد|شروط\s+العقد)/i.test(q),
+    score: q => (/\b(job offer|negotiate|salary expectation|rate check|contract|nda|msa|sow|agreement)\b/i.test(q) || /(?:عرض\s+عمل|تفاوض\s+على\s+الراتب|مراجعة\s+عقد|فحص\s+عقد|شروط\s+العقد)/i.test(q) ? 84 : 0),
     skills: ['09-offer-negotiator', '23-contract-and-nda-auditor'],
     workflow: null,
     readiness: 'task-specific (offer/contract text + verified compensation/notice floor; no /setup required)',
@@ -1440,7 +1667,36 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'application-prep-and-fill',
-    matches: q => /(^|\s)\/apply-url\b|\b(prepare (?:my |an )?application|upload (?:my |the tailored )?resume to|answer (?:this |these )?application question|ats form|easy apply)\b/i.test(q),
+    matches: raw => {
+      const q = normRouteQuery(raw);
+      if (/(^|\s)\/apply-url\b/i.test(q)) return true;
+      if (/\b(whether\s+i\s+should\s+apply|should\s+i\s+apply|if\s+i\s+should\s+apply)\b/i.test(q) || /(?:هل\s+[أا]قدم|تنصحني\s+[أا]قدم)/i.test(q)) return false;
+      if (/\b(run today'?s job run|start applying|daily job run|apply to jobs today)\b/i.test(q) || /(?:التقديم\s+اليومي|جولة\s+الوظائف\s+اليومية)/i.test(q)) return false;
+      if (/\b(fiverr|khamsat|upwork|mostaql|freelancer(?:\.com)?|malt|freelance|bid|bids|bidding|proposals?)\b/i.test(q) || /(?:مستقل|خمسات|فريلانس|تقديم\s+عرض|عروض\s+المشاريع)/i.test(q)) return false;
+      return (
+        /\b(prepare (?:my |an )?application|upload (?:my |the tailored )?resume to|answer (?:this |these )?application question|ats form|easy apply)\b/i.test(q) ||
+        /\b(i\s+want\s+to\s+apply|help\s+me\s+apply|please\s+apply|let'?s\s+apply|apply\s+(?:now\s+)?(?:to|for|on)\b|fill\s+(?:out\s+|in\s+)?(?:this\s+|the\s+|an?\s+)?(?:job\s+|ats\s+)?application|submit\s+(?:my\s+|this\s+|an?\s+)?application)/i.test(q) ||
+        (/(?:^|\s)apply\b/i.test(q) && /\b(this\s+job|a\s+job|the\s+job|role|position|opening|linkedin|greenhouse|lever|ashby|workday|wuzzuf|wellfound|https?:\/\/)/i.test(q)) ||
+        /(?:قدملي|قدم\s+على|(?:عايز|عاوز|اريد|أريد|ابغى|أبغى|محتاج)\s+[أا]قدم|تقديم\s+على\s+(?:وظيف|الوظيف|هذه\s+الوظيف|اللينك|الرابط|لينك)|امل[أا]\s+(?:فورم|نموذج|استمارة)\s+التقديم|(?:جاوب|إجابة|اجابة)\s+سؤال\s+التقديم)/i.test(q) ||
+        (/(?:قدم|[أا]قدم|تقديم)/i.test(q) && /https?:\/\//i.test(q))
+      );
+    },
+    score: q => {
+      if (/(^|\s)\/apply-url\b/i.test(q)) return 100;
+      if (/\b(whether\s+i\s+should\s+apply|should\s+i\s+apply|if\s+i\s+should\s+apply)\b/i.test(q) || /(?:هل\s+[أا]قدم|تنصحني\s+[أا]قدم)/i.test(q)) return 0;
+      if (/\b(run today'?s job run|start applying|daily job run|apply to jobs today)\b/i.test(q) || /(?:التقديم\s+اليومي|جولة\s+الوظائف\s+اليومية)/i.test(q)) return 0;
+      if (/\b(fiverr|khamsat|upwork|mostaql|freelancer(?:\.com)?|malt|freelance|bid|bids|bidding|proposals?)\b/i.test(q) || /(?:مستقل|خمسات|فريلانس|تقديم\s+عرض|عروض\s+المشاريع)/i.test(q)) return 0;
+      if (
+        /\b(prepare (?:my |an )?application|upload (?:my |the tailored )?resume to|answer (?:this |these )?application question|ats form|easy apply)\b/i.test(q) ||
+        /\b(i\s+want\s+to\s+apply|help\s+me\s+apply|please\s+apply|let'?s\s+apply|apply\s+(?:now\s+)?(?:to|for|on)\b|fill\s+(?:out\s+|in\s+)?(?:this\s+|the\s+|an?\s+)?(?:job\s+|ats\s+)?application|submit\s+(?:my\s+|this\s+|an?\s+)?application)/i.test(q) ||
+        (/(?:^|\s)apply\b/i.test(q) && /\b(this\s+job|a\s+job|the\s+job|role|position|opening|linkedin|greenhouse|lever|ashby|workday|wuzzuf|wellfound|https?:\/\/)/i.test(q)) ||
+        /(?:قدملي|قدم\s+على|(?:عايز|عاوز|اريد|أريد|ابغى|أبغى|محتاج)\s+[أا]قدم|تقديم\s+على\s+(?:وظيف|الوظيف|هذه\s+الوظيف|اللينك|الرابط|لينك)|امل[أا]\s+(?:فورم|نموذج|استمارة)\s+التقديم|(?:جاوب|إجابة|اجابة)\s+سؤال\s+التقديم)/i.test(q) ||
+        (/(?:قدم|[أا]قدم|تقديم)/i.test(q) && /https?:\/\//i.test(q))
+      ) {
+        return 88;
+      }
+      return 0;
+    },
     skills: ['03-tailor-resume-and-verify', '04-fill-and-apply', '05-outreach-and-interview-prep', '06-log-and-insights', 'meta-self-verification'],
     workflow: '.agent/workflows/apply-url.md',
     readiness: 'task-specific for prep (CV + JD + relevant answers); full gate + DOM Read-Back + explicit APPROVE for live ATS Submit',
@@ -1451,7 +1707,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'tracking-and-insights',
-    matches: q => /(^|\s)\/weekly-report\b|\b(track (?:my )?applications|application history|analy[sz]e (?:my )?rejections|why am i getting rejected|ghosted|export (?:my )?application report|update (?:an )?existing application|follow-?up|calibrate|recruiter (?:email|message|replied))\b/i.test(q),
+    matches: q => /(^|\s)\/weekly-report\b|\b(track (?:my )?applications|application history|analy[sz]e (?:my )?rejections|why am i getting rejected|ghosted|export (?:my )?application report|update (?:an )?existing application|follow-?up|calibrate|recruiter (?:email|message|replied))\b|(?:تقرير\s+التقديمات|سجل\s+التقديمات|ليه\s+بيترفض|تحليل\s+الرفض|رد\s+الريكروتر|متابعة\s+التقديمات)/i.test(q),
+    score: q => (/(^|\s)\/weekly-report\b/i.test(q) ? 100 : (/\b(track (?:my )?applications|application history|analy[sz]e (?:my )?rejections|why am i getting rejected|ghosted|export (?:my )?application report|update (?:an )?existing application|follow-?up|calibrate|recruiter (?:email|message|replied))\b|(?:تقرير\s+التقديمات|سجل\s+التقديمات|ليه\s+بيترفض|تحليل\s+الرفض|رد\s+الريكروتر|متابعة\s+التقديمات)/i.test(q) ? 83 : 0)),
     skills: ['06-log-and-insights', '08-follow-up-radar', '12-recruiter-inbox-triage', '16-rejection-pattern-analyzer', '17-score-calibration'],
     workflow: '.agent/workflows/weekly-report.md',
     readiness: 'task-specific (logs/applications-log.json; no Playwright or Notion required)',
@@ -1462,7 +1719,12 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'job-discovery-and-triage',
-    matches: q => /\b(find .*jobs?|jobs? in |remote .*jobs?|analy[sz]e this .*job|should i apply|compare these jobs|rank them|discover jobs)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return /\b(find .*jobs?|search .*jobs?|jobs? in |remote .*jobs?|analy[sz]e this .*job|should i apply|compare these jobs|rank them|discover jobs)\b|(?:دور\s+على\s+وظائف|ابحث\s+عن\s+وظائف|وظائف\s+ريموت|حلل\s+(?:هذه\s+)?الوظيف|هل\s+[أا]قدم|قارن\s+بين\s+الوظائف)/i.test(q); },
+    score: q => {
+      if (/\b(analy[sz]e this .*job|whether i should apply|should i apply|compare these jobs|rank them)\b|(?:حلل\s+(?:هذه\s+)?الوظيف|هل\s+[أا]قدم|تنصحني\s+[أا]قدم|قارن\s+بين\s+الوظائف)/i.test(q)) return 90;
+      if (/\b(find .*jobs?|search .*jobs?|jobs? in |remote .*jobs?|discover jobs)\b|(?:دور\s+على\s+وظائف|ابحث\s+عن\s+وظائف|وظائف\s+ريموت)/i.test(q)) return 82;
+      return 0;
+    },
     skills: ['02-discover-and-triage', '25-prompt-injection-defense', '26-deduplication-and-blacklist-guard', '28-recruiter-brand-and-domain-intelligence', 'platforms/linkedin'],
     workflow: null,
     readiness: 'task-specific (verified CV facts + query or URLs/JDs/screenshots; no /setup wall for read-only analysis)',
@@ -1473,7 +1735,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'tailor-cv',
-    matches: q => /(^|\s)\/(?:quick-tailor|tailor-cv)\b|\b(tailor (?:my )?cv|compare (?:my )?cv against)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return /(^|\s)\/(?:quick-tailor|tailor-cv)\b|\b(tailor (?:my )?(?:cv|resume)|customize (?:my )?(?:cv|resume) for|compare (?:my )?(?:cv|resume) against)\b|(?:فصل\s+(?:السي\s?في|سيرتي\s+الذاتية|السيرة\s+الذاتية)|عدل\s+(?:السي\s?في|سيرتي)\s+(?:على|لهذه)\s+الوظيف|قارن\s+(?:السي\s?في|سيرتي)\s+ب)/i.test(q); },
+    score: q => (/(^|\s)\/(?:quick-tailor|tailor-cv)\b/i.test(q) ? 100 : (/\b(tailor (?:my )?(?:cv|resume)|customize (?:my )?(?:cv|resume) for|compare (?:my )?(?:cv|resume) against)\b|(?:فصل\s+(?:السي\s?في|سيرتي\s+الذاتية|السيرة\s+الذاتية)|عدل\s+(?:السي\s?في|سيرتي)\s+(?:على|لهذه)\s+الوظيف|قارن\s+(?:السي\s?في|سيرتي)\s+ب)/i.test(q) ? 86 : 0)),
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify', '21-ats-keyword-heatmap', '28-recruiter-brand-and-domain-intelligence'],
     workflow: '.agent/workflows/quick-tailor.md',
     readiness: 'task-specific (CV + 1 JD; zero browser login or /setup required)',
@@ -1484,7 +1747,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'cv-translate',
-    matches: q => /\b(arabic|english|german|french|spanish|rtl|translate)\b/i.test(q) && /\b(cv|resume)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return (/\b(arabic|english|german|french|spanish|rtl|translate)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:ترجم|ترجمة|عربي|إنجليزي|انجليزي|ألماني)/i.test(q) && /(?:سي\s?في|سيرتي|السيرة\s+الذاتية|\bcv\b)/i.test(q)); },
+    score: q => ((/\b(arabic|english|german|french|spanish|rtl|translate)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:ترجم|ترجمة|عربي|إنجليزي|انجليزي|ألماني)/i.test(q) && /(?:سي\s?في|سيرتي|السيرة\s+الذاتية|\bcv\b)/i.test(q)) ? 84 : 0),
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify', '15-multilingual-adaptation'],
     workflow: null,
     readiness: 'task-specific (source CV + target language; preserves original file)',
@@ -1495,7 +1759,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'cv-convert',
-    matches: q => /\b(convert|export|make|create)\b/i.test(q) && /\b(pdf|word|word-compatible|docx|doc|html|txt)\b/i.test(q) && /\b(cv|resume)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return (/\b(convert|export|make|create)\b/i.test(q) && /\b(pdf|word|word-compatible|docx|doc|html|txt)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:حول|تحويل|استخرج|تصدير)/i.test(q) && /\b(pdf|word|docx|doc|html|txt)\b/i.test(q) && /(?:سي\s?في|سيرتي|السيرة\s+الذاتية|\bcv\b)/i.test(q)); },
+    score: q => ((/\b(convert|export|make|create)\b/i.test(q) && /\b(pdf|word|word-compatible|docx|doc|html|txt)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:حول|تحويل|استخرج|تصدير)/i.test(q) && /\b(pdf|word|docx|doc|html|txt)\b/i.test(q) && /(?:سي\s?في|سيرتي|السيرة\s+الذاتية|\bcv\b)/i.test(q)) ? 83 : 0),
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify'],
     workflow: null,
     readiness: 'task-specific (source CV; no /setup required)',
@@ -1506,7 +1771,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'cv-create',
-    matches: q => /\b(create|build|write|make)\b/i.test(q) && /\b(new cv|cv from scratch|resume from scratch|from scratch)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return (/\b(create|build|write|make)\b/i.test(q) && /\b(new cv|cv from scratch|resume from scratch|from scratch)\b/i.test(q)) || (/(?:اعمل|أنشئ|انشئ|اكتب)\s+(?:سي\s?في|سيرة\s+ذاتية).*(?:جديد|من\s+الصفر)/i.test(q)); },
+    score: q => ((/\b(create|build|write|make)\b/i.test(q) && /\b(new cv|cv from scratch|resume from scratch|from scratch)\b/i.test(q)) || (/(?:اعمل|أنشئ|انشئ|اكتب)\s+(?:سي\s?في|سيرة\s+ذاتية).*(?:جديد|من\s+الصفر)/i.test(q)) ? 83 : 0),
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify', '28-recruiter-brand-and-domain-intelligence'],
     workflow: null,
     readiness: 'task-specific (guided interview; zero /setup or browser login required)',
@@ -1517,7 +1783,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'cv-edit',
-    matches: q => /\b(improve|edit|update|rewrite|strengthen|shorten|reorder|remove|add .*project|change .*summary|summary|bullet)\b/i.test(q) && /\b(cv|resume|summary|project|skills|bullets|section|page)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return (/\b(improve|edit|update|rewrite|strengthen|shorten|reorder|remove|add .*project|change .*summary|summary|bullet)\b/i.test(q) && /\b(cv|resume|summary|project|skills|bullets|section|page)\b/i.test(q)) || (/(?:حسن|عدل|حدث|اكتب|ضف|أضف)/i.test(q) && /(?:ملخص\s+السي\s?في|ملخص\s+سيرتي|نقاط\s+السي\s?في|مشروع.*السي\s?في)/i.test(q)); },
+    score: q => ((/\b(improve|edit|update|rewrite|strengthen|shorten|reorder|remove|add .*project|change .*summary|summary|bullet)\b/i.test(q) && /\b(cv|resume|summary|project|skills|bullets|section|page)\b/i.test(q)) || (/(?:حسن|عدل|حدث|اكتب|ضف|أضف)/i.test(q) && /(?:ملخص\s+السي\s?في|ملخص\s+سيرتي|نقاط\s+السي\s?في|مشروع.*السي\s?في)/i.test(q)) ? 78 : 0),
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify', '28-recruiter-brand-and-domain-intelligence', 'meta-self-verification'],
     workflow: null,
     readiness: 'task-specific (existing CV or session CV + requested edit; preserves original)',
@@ -1528,7 +1795,8 @@ export const ROUTE_RULES = [
   },
   {
     intent: 'cv-review-import',
-    matches: q => /\b(upload|import|review|audit|check|read|parse)\b/i.test(q) && /\b(cv|resume)\b/i.test(q),
+    matches: raw => { const q = normRouteQuery(raw); return (/\b(upload|import|review|audit|check|read|parse)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:راجع|مراجعة|افحص|تقييم|اقرأ)\s+(?:السي\s?في|سيرتي\s+الذاتية|السيرة\s+الذاتية)/i.test(q)); },
+    score: q => ((/\b(upload|import|review|audit|check|read|parse)\b/i.test(q) && /\b(cv|resume)\b/i.test(q)) || (/(?:راجع|مراجعة|افحص|تقييم|اقرأ)\s+(?:السي\s?في|سيرتي\s+الذاتية|السيرة\s+الذاتية)/i.test(q)) ? 80 : 0),
     skills: ['01-resume-ingestion', '14-privacy-pii-shield'],
     workflow: null,
     readiness: 'task-specific (CV file or pasted text; no /setup or browser login required)',
@@ -1544,7 +1812,16 @@ export function matchNaturalLanguageRoute(query) {
   if (!q) {
     throw new Error('Usage: veycraft route "<natural-language request>" [--json]');
   }
-  const hit = ROUTE_RULES.find(r => r.matches(q)) || {
+  let bestRule = null;
+  let bestScore = 0;
+  for (const rule of ROUTE_RULES) {
+    const s = scoreRouteRule(rule, q);
+    if (s > bestScore) {
+      bestScore = s;
+      bestRule = rule;
+    }
+  }
+  const hit = bestRule || {
     intent: 'general-career-assistant',
     skills: ['01-resume-ingestion', '03-tailor-resume-and-verify'],
     workflow: null,
@@ -1554,7 +1831,8 @@ export function matchNaturalLanguageRoute(query) {
     fallback: 'Inspect context/ first and ask 1 targeted question',
     outputs: ['Focused next step without forcing /setup'],
   };
-  return { query: q, ...hit };
+  const { matches: _m, score: _s, ...publicRule } = hit;
+  return { query: q, ...publicRule, confidence_score: bestScore };
 }
 
 export function verifyArtifactFile(filePath, factsConfig = null) {
@@ -1754,6 +2032,31 @@ export function loadFactsConfig(factsPath, { root, source, home = os.homedir(), 
   return { allowedMetrics, forbiddenSkills: [] };
 }
 
+export const VERIFY_DIR_EXCLUDED_DOCS = new Set([
+  'agents.md',
+  'claude.md',
+  'gemini.md',
+  'warp.md',
+  'crush.md',
+  'readme.md',
+  'readme.ar.md',
+  'authors.md',
+  'changelog.md',
+  'contributing.md',
+  'security.md',
+  'platforms.md',
+  'acceptance.md',
+  'hired.md',
+  'drop_your_files_here.md',
+  'registry.md',
+  'rubric.md',
+  'skill_catalog.md',
+  'compatibility.md',
+  'architecture.md',
+  'execution-safety.md',
+  'chat-commands.md',
+]);
+
 export function verifyArtifactTarget(targetArg, {
   factsPath = null,
   root,
@@ -1775,22 +2078,34 @@ export function verifyArtifactTarget(targetArg, {
   const resolved = targetInfo.resolved;
   const factsConfig = factsPath ? loadFactsConfig(factsPath, { root, source, home, cwd }) : null;
   const stat = targetInfo.stat;
+  let skippedRepoDocs = 0;
+  const isDocsDir = stat.isDirectory() && path.basename(resolved).toLowerCase() === 'docs';
   const files = stat.isDirectory()
     ? fs.readdirSync(resolved)
-        .filter(f => /\.(html|doc|docx|txt|pdf|md)$/i.test(f))
-        .sort()
-        .map(f => {
-          const childPath = path.join(resolved, f);
-          refuseSymlinkBase(childPath, targetInfo.boundary, home);
-          const childStat = fs.lstatSync(childPath);
-          if (childStat.isSymbolicLink() || !childStat.isFile()) {
-            throw new Error(`Refusing symbolic-link or non-regular file in verify directory: ${childPath}`);
-          }
-          return childPath;
-        })
+      .filter(f => {
+        if (!/\.(html|doc|docx|txt|pdf|md)$/i.test(f)) return false;
+        if ((isDocsDir && /\.md$/i.test(f)) || VERIFY_DIR_EXCLUDED_DOCS.has(f.toLowerCase())) {
+          skippedRepoDocs++;
+          return false;
+        }
+        return true;
+      })
+      .sort()
+      .map(f => {
+        const childPath = path.join(resolved, f);
+        refuseSymlinkBase(childPath, targetInfo.boundary, home);
+        const childStat = fs.lstatSync(childPath);
+        if (childStat.isSymbolicLink() || !childStat.isFile()) {
+          throw new Error(`Refusing symbolic-link or non-regular file in verify directory: ${childPath}`);
+        }
+        return childPath;
+      })
     : [resolved];
 
   if (files.length === 0) {
+    if (skippedRepoDocs > 0) {
+      throw new Error(`No deliverable artifacts found in ${resolved} (skipped ${skippedRepoDocs} workspace documentation file(s); pass \`logs/resumes/<job>/\` or a specific file).`);
+    }
     throw new Error(`No resume/deliverable files found in ${resolved}`);
   }
 
@@ -2339,8 +2654,8 @@ export async function runDoctorFix({
         }
         const upgradeReason = prevCdp
           ? (isWindowsShimChromeDevtoolsServer(prevCdp)
-              ? '.cmd shim -> node JS entrypoint'
-              : (isSlowNpxChromeDevtoolsServer(prevCdp) ? 'npx -> node JS entrypoint' : 'bare binary -> node JS entrypoint'))
+            ? '.cmd shim -> node JS entrypoint'
+            : (isSlowNpxChromeDevtoolsServer(prevCdp) ? 'npx -> node JS entrypoint' : 'bare binary -> node JS entrypoint'))
           : null;
         servers.chrome_devtools = cdpCfg;
         const nextText = JSON.stringify({ ...current, mcpServers: servers }, null, 2) + '\n';

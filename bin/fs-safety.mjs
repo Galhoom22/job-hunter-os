@@ -703,14 +703,24 @@ export async function fetchTextWithSafeRedirects(initialUrl, {
     }
 
     if (!REDIRECT_STATUS_CODES.has(res.status)) {
-      const contentType = res.headers && typeof res.headers.get === 'function'
-        ? String(res.headers.get('content-type') || '')
-        : String(res.headers?.['content-type'] || '');
+      const getHeader = (name) => {
+        if (res.headers && typeof res.headers.get === 'function') return String(res.headers.get(name) || '');
+        if (res.headers && typeof res.headers === 'object') {
+          const hitKey = Object.keys(res.headers).find(k => k.toLowerCase() === name.toLowerCase());
+          return hitKey ? String(res.headers[hitKey] || '') : '';
+        }
+        return '';
+      };
+      const contentType = getHeader('content-type');
+      const etag = getHeader('etag') || null;
+      const retryAfter = getHeader('retry-after') || null;
       return {
         status: res.status,
         finalUrl: currentUrl.href,
         redirects: hop,
         contentType,
+        etag,
+        retryAfter,
         text: res.text,
       };
     }

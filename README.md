@@ -1,6 +1,6 @@
 # Veycraft
 
-**Zero-dependency CLI, native MCP server, and 56 AI skills for job hunting, global freelancing, and no-clone GitHub operations — inside the AI coding agent you already use.**
+**Zero-dependency CLI, native MCP server, and 56 AI skills (43 core + 13 platform playbooks) for job hunting, global freelancing, and no-clone GitHub operations — inside the AI coding agent you already use.**
 
 Cuts browser and context token usage by **85%–95%** via a local zero-token fast-path (`brief`, `feed-scan`, safe DOM distiller, single-shot batch fill) while enforcing **zero fabricated experience** and **unconditional human `APPROVE` gates**.
 
@@ -24,7 +24,7 @@ Cuts browser and context token usage by **85%–95%** via a local zero-token fas
 
 ## 60-Second Quickstart
 
-Requires **Node.js `>= 18.0.0`** (Windows, macOS, Linux · `0` runtime / `0` dev npm dependencies · Playwright & Notion MCP strictly optional).
+Requires **Node.js `>= 22.0.0`** (Windows, macOS, Linux · `0` runtime / `0` dev npm dependencies · built-in WebSocket for native CDP · Playwright & Notion MCP strictly optional).
 
 ```bash
 # 1. Initialize workspace & link your AI coding IDE non-destructively
@@ -119,6 +119,7 @@ flowchart LR
 ### 1. Job Hunting &amp; Truthful ATS Tailoring
 - **Commands:** `npx veycraft feed-scan --all` · `/quick-tailor` · `/tailor-cv` · `/apply-url <url>` · `/daily-run`
 - Scans public RSS/JSON boards locally with `Fit Score (0–100)`, tailors single-column `HTML` + `TXT` + Word-compatible `.doc` resumes (never fake `.docx`), produces an **Evidence Map** + 4-bucket **ATS Keyword Heatmap**, isolates missing skills under **True Gaps**, and pauses at a Live DOM Read-Back Table ahead of explicit human `APPROVE`.
+- **ATS Scope &amp; Account-Portal Boundary:** Supported boards &amp; public ATS forms (`LinkedIn`, `Greenhouse`, `Lever`, `Ashby`, `SmartRecruiters`, `Wellfound`, `Wuzzuf`, etc.) automate form preparation ahead of `APPROVE`. Per-employer account portals (`Workday`, `Taleo`) are intentionally set to `max_per_platform: 0` in [`config/guardrails.yaml`](config/guardrails.yaml) to protect candidate accounts and hand off via a 30-second ready-to-upload package (verified PDF + pre-computed screening answers).
 
 ### 2. Global Freelancing via Real Browser
 - **Commands:** `/freelance-service` ([Skill 55](skills/55-freelance-profile-and-service-publisher.md)) · `/freelance-bid` ([Skill 56](skills/56-freelance-offer-radar-and-batch-bidder.md))
@@ -138,10 +139,10 @@ Full catalogs: **[56-Skill Catalog](docs/SKILL_CATALOG.md)** · **[Chat &amp; Sl
 
 | Command | What It Does |
 |---|---|
-| `veycraft init [--global] [--ide <name>]` | Non-destructively scaffolds workspace (`~/.veycraft` or local) and links IDE skills/rules/MCP |
+| `veycraft init [--global] [--ide <auto\|all\|name>]` | Non-destructively scaffolds workspace (`~/.veycraft` or local) and links detected IDE skills/rules/MCP |
 | `veycraft onboard [--non-interactive \| --stdin]` | 60-second setup wizard creating verified `context/` files + `< 400`-token `context/brief.json` |
 | `veycraft brief [--refresh] [--ensure-baseline-pdf] [--autopilot] [--json]` | Compiles/reads cached zero-PII brief (`mtimeMs + sha256`), caches baseline PDF CV &amp; opt-in autopilot thresholds |
-| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|upload>` | Native `127.0.0.1` zero-dependency Chrome CDP engine (trusted input events &amp; zero-dialog `--trigger` PDF upload) |
+| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | Native `127.0.0.1` zero-dependency Chrome CDP engine (single-shot `fill-many`, `wait`, `iframes` &amp; programmatic `Submit` gate) |
 | `veycraft feed-scan --all [--json]` | Scans configured RSS/Atom/JSON feeds (`max 4` concurrent, SSRF-safe) → `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | Emits zero-interpolation DOM extraction or non-submitting batch-fill JS payloads |
 | `veycraft ui [--port <n>] [--no-open]` | Launches read-only `127.0.0.1` Web UI (Overview, Kanban, Analytics, Studio, 56 Skills) |
@@ -225,8 +226,8 @@ npm update -g veycraft && veycraft update --global
 # Uninstall CLI only (keeps ~/.veycraft data intact)
 npm uninstall -g veycraft
 
-# Local verification suite (20/20 evals · 133/133 journeys · 141/141 unit tests)
-npm run prepublishOnly && node --test evals/*.test.mjs
+# Local verification suite (20/20 evals · 133/133 journeys · 144/144 unit tests + pack:check)
+npm run prepublishOnly
 ```
 
 - **Docs:** [`AGENTS.md`](AGENTS.md) · [`skills/REGISTRY.md`](skills/REGISTRY.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/SKILL_CATALOG.md`](docs/SKILL_CATALOG.md) · [`docs/chat-commands.md`](docs/chat-commands.md) · [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) · [`docs/execution-safety.md`](docs/execution-safety.md) · [`PLATFORMS.md`](PLATFORMS.md) · [`ACCEPTANCE.md`](ACCEPTANCE.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`HIRED.md`](HIRED.md)

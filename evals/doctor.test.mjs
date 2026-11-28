@@ -545,3 +545,42 @@ test('8. macOS/Linux symlinked global binary & stripped-PATH nvm/Homebrew resolv
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test('8. evaluateDoctorSnapshot enforces Node.js >= 22 runtime requirement cleanly', async () => {
+  const ws = makeTempDir('veycraft-doctor-node-');
+  const fakeHome = makeTempDir('veycraft-doctor-node-home-');
+  try {
+    const okSnap = await evaluateDoctorSnapshot({
+      root: SOURCE_ROOT,
+      source: SOURCE_ROOT,
+      home: fakeHome,
+      nodeVersion: '22.12.0',
+      offline: true,
+      readOnly: true,
+    });
+    assert.equal(okSnap.payload.node, '22.12.0');
+    assert.equal(okSnap.payload.node_ok, true);
+    assert.equal(okSnap.criticalFailures, 0);
+    assert.equal(okSnap.exitCode, 0);
+
+    const oldSnap = await evaluateDoctorSnapshot({
+      root: SOURCE_ROOT,
+      source: SOURCE_ROOT,
+      home: fakeHome,
+      nodeVersion: '20.18.0',
+      offline: true,
+      readOnly: true,
+    });
+    assert.equal(oldSnap.payload.node, '20.18.0');
+    assert.equal(oldSnap.payload.node_ok, false);
+    assert.ok(oldSnap.criticalFailures >= 1);
+    assert.equal(oldSnap.exitCode, 1);
+    assert.ok(
+      oldSnap.events.some(e => e.level === 'fail' && /Node\.js >= 22 required/i.test(e.message)),
+      'Expected fail event stating Node.js >= 22 required',
+    );
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

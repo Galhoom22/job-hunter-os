@@ -348,6 +348,7 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
   }
 
   if (Object.keys(loaded).length === 0 || !hasRealSource) {
+    const hint = 'Run `veycraft onboard` for 60-second setup, or add your CV to `context/cv.md` and re-run `veycraft brief`.';
     return {
       ok: true,
       brief_ready: false,
@@ -357,6 +358,7 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
       reason: Object.keys(loaded).length === 0
         ? 'No context/ source files found (cv.md, profile.md, preferences.yaml, resume-facts.json).'
         : 'All detected context/ files still contain unresolved {{PLACEHOLDER}} template markers.',
+      hint,
       brief: null,
     };
   }
@@ -946,13 +948,142 @@ function scoreFeedItem(item, brief) {
   return { score, matched_skills: matchedSkills.slice(0, 6), unverified_required: missingForbidden };
 }
 
+const MAX_SEEN_RADAR_ENTRIES = 2000;
+const MAX_CACHED_ETAG_BYTES = 512 * 1024;
+
+export function loadRadarSeenMemory(root, { home = os.homedir() } = {}) {
+  const resolvedRoot = path.resolve(root);
+  const seenPath = path.join(resolvedRoot, 'logs', 'radar', 'seen.json');
+  if (!fs.existsSync(seenPath)) return {};
+  try {
+    refuseSymlink(seenPath, resolvedRoot, home);
+    const parsed = JSON.parse(fs.readFileSync(seenPath, 'utf8'));
+    return isObj(parsed?.items) ? parsed.items : (isObj(parsed) ? parsed : {});
+  } catch {
+    return {};
+  }
+}
+
+export function saveRadarSeenMemory(root, seenItems, { home = os.homedir() } = {}) {
+  if (!isObj(seenItems)) return;
+  const resolvedRoot = path.resolve(root);
+  const seenPath = path.join(resolvedRoot, 'logs', 'radar', 'seen.json');
+  const entries = Object.entries(seenItems);
+  entries.sort((a, b) => String(b[1]?.last_seen_at || '').localeCompare(String(a[1]?.last_seen_at || '')));
+  const trimmed = Object.fromEntries(entries.slice(0, MAX_SEEN_RADAR_ENTRIES));
+  const payload = {
+    schema_version: 1,
+    updated_at: new Date().toISOString(),
+    items: trimmed,
+  };
+  writeAtomic(seenPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600, boundary: resolvedRoot, home });
+}
+
+function loadFeedHttpCache(root, { home = os.homedir() } = {}) {
+  const resolvedRoot = path.resolve(root);
+  const cachePath = path.join(resolvedRoot, 'logs', 'radar', 'http-cache.json');
+  if (!fs.existsSync(cachePath)) return {};
+  try {
+    refuseSymlink(cachePath, resolvedRoot, home);
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    return isObj(parsed?.feeds) ? parsed.feeds : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFeedHttpCache(root, feedsMap, { home = os.homedir() } = {}) {
+  if (!isObj(feedsMap) || Object.keys(feedsMap).length === 0) return;
+  const resolvedRoot = path.resolve(root);
+  const cachePath = path.join(resolvedRoot, 'logs', 'radar', 'http-cache.json');
+  const entries = Object.entries(feedsMap).slice(-30);
+  writeAtomic(
+    cachePath,
+    JSON.stringify({ schema_version: 1, updated_at: new Date().toISOString(), feeds: Object.fromEntries(entries) }, null, 2) + '\n',
+    { mode: 0o600, boundary: resolvedRoot, home },
+  );
+}
+
+async function fetchFeedWithCacheAndRetry(url, {
+  httpCache = null,
+  cacheUpdates = null,
+  fetchImpl = null,
+  lookupImpl = undefined,
+  maxRetries = 1,
+  retryDelayMs = 150,
+  sleepImpl = (ms) => new Promise(r => setTimeout(r, ms)),
+} = {}) {
+  const cachedEntry = isObj(httpCache?.[url]) ? httpCache[url] : null;
+  const extraHeaders = {};
+  if (cachedEntry?.etag && typeof cachedEntry.text === 'string') {
+    extraHeaders['If-None-Match'] = String(cachedEntry.etag);
+  }
+  const mergedHeaders = {
+    'User-Agent': 'veycraft-feed-scan/2.9',
+    Accept: 'application/json, application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9',
+    ...extraHeaders,
+  };
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchTextWithSafeRedirects(url, { fetchImpl, lookupImpl, headers: mergedHeaders });
+      if (res.status === 304 && cachedEntry && typeof cachedEntry.text === 'string') {
+        return {
+          status: 200,
+          fromCache: true,
+          finalUrl: res.finalUrl || url,
+          text: cachedEntry.text,
+        };
+      }
+      if (res.status >= 200 && res.status < 300) {
+        if (res.etag && cacheUpdates && Buffer.byteLength(res.text || '', 'utf8') <= MAX_CACHED_ETAG_BYTES) {
+          cacheUpdates[url] = {
+            etag: res.etag,
+            text: res.text,
+            cached_at: new Date().toISOString(),
+          };
+        }
+        return {
+          status: res.status,
+          fromCache: false,
+          finalUrl: res.finalUrl || url,
+          text: res.text,
+        };
+      }
+      const isRetryableStatus = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (isRetryableStatus && attempt < maxRetries) {
+        let waitMs = retryDelayMs;
+        if (res.retryAfter && /^\d+$/.test(String(res.retryAfter).trim())) {
+          waitMs = Math.min(2000, Math.max(retryDelayMs, Number(res.retryAfter) * 1000));
+        }
+        if (waitMs > 0) await sleepImpl(waitMs);
+        continue;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransientNet = /timed out|ECONNRESET|EAI_AGAIN|socket hang up/i.test(msg);
+      if (isTransientNet && attempt < maxRetries) {
+        if (retryDelayMs > 0) await sleepImpl(retryDelayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('Feed request failed');
+}
+
 export async function scanPublicFeeds(root, {
   url = null,
   file = null,
   top = 10,
   minBudget = null,
+  minFit = null,
   fetchImpl = null,
   lookupImpl = undefined,
+  retryDelayMs = 150,
   home = os.homedir(),
   cwd = null,
 } = {}) {
@@ -977,9 +1108,20 @@ export async function scanPublicFeeds(root, {
     rawText = readFileBoundedSync(candidate, MAX_LOCAL_FEED_BYTES, 'feed file').toString('utf8');
     sourceLabel = path.relative(resolvedRoot, candidate).replace(/\\/g, '/');
   } else {
-    const res = await fetchTextWithSafeRedirects(url, { fetchImpl, lookupImpl });
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`Feed request returned HTTP ${res.status} for ${res.finalUrl}`);
+    const httpCache = loadFeedHttpCache(resolvedRoot, { home });
+    const cacheUpdates = {};
+    let res;
+    try {
+      res = await fetchFeedWithCacheAndRetry(url, { httpCache, cacheUpdates, fetchImpl, lookupImpl, retryDelayMs });
+    } catch (err) {
+      const m = err instanceof Error ? err.message : String(err);
+      if (/^HTTP \d+$/.test(m)) {
+        throw new Error(`Feed request returned ${m} for ${url}`);
+      }
+      throw err;
+    }
+    if (Object.keys(cacheUpdates).length > 0) {
+      saveFeedHttpCache(resolvedRoot, { ...httpCache, ...cacheUpdates }, { home });
     }
     rawText = res.text;
     sourceLabel = res.finalUrl;
@@ -995,6 +1137,8 @@ export async function scanPublicFeeds(root, {
   let filteredDuplicates = 0;
   let filteredBlacklist = 0;
   let filteredBudget = 0;
+  let filteredMinFit = 0;
+  const effMinFit = Number.isFinite(minFit) ? minFit : null;
   const scored = [];
   const seenLocal = new Set();
 
@@ -1019,6 +1163,10 @@ export async function scanPublicFeeds(root, {
     }
 
     const fit = scoreFeedItem(item, brief);
+    if (effMinFit !== null && fit.score < effMinFit) {
+      filteredMinFit++;
+      continue;
+    }
     scored.push({
       title: item.title,
       url: item.url,
@@ -1045,6 +1193,7 @@ export async function scanPublicFeeds(root, {
     filtered_duplicates: filteredDuplicates,
     filtered_blacklist: filteredBlacklist,
     filtered_budget: filteredBudget,
+    filtered_min_fit: filteredMinFit,
     returned_count: topItems.length,
     items: topItems,
   };
@@ -1104,6 +1253,11 @@ export async function scanAllConfiguredFeeds(root, {
   configPath = null,
   top = 15,
   minBudget = null,
+  minFit = null,
+  freshOnly = false,
+  includeSeen = false,
+  todayOverride = null,
+  retryDelayMs = 150,
   concurrency = 4,
   write = true,
   fetchImpl = null,
@@ -1133,8 +1287,15 @@ export async function scanAllConfiguredFeeds(root, {
   const briefResult = compileCandidateBrief(resolvedRoot, { write: false, home });
   const brief = briefResult.brief || null;
   const { urlKeys, fpKeys } = loadExistingDedupKeys(resolvedRoot, { home });
+  const seenMemory = loadRadarSeenMemory(resolvedRoot, { home });
+  const httpCache = write ? loadFeedHttpCache(resolvedRoot, { home }) : {};
+  const cacheUpdates = {};
   const blacklist = (brief?.constraints?.blacklist || []).map(b => b.toLowerCase());
   const globalMinBudget = Number.isFinite(minBudget) ? minBudget : (brief?.rate_floor?.min_budget ?? null);
+  const effMinFit = Number.isFinite(minFit) ? minFit : null;
+  const today = typeof todayOverride === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayOverride)
+    ? todayOverride
+    : new Date().toISOString().slice(0, 10);
 
   // Bounded concurrency worker pool (max 4 concurrent sources) with per-source fault isolation
   let nextIdx = 0;
@@ -1152,6 +1313,7 @@ export async function scanAllConfiguredFeeds(root, {
       try {
         let rawText = '';
         let sourceLabel = feed.url || feed.file || feed.name;
+        let fromCache = false;
         if (feed.file) {
           const fAbs = path.isAbsolute(feed.file) ? path.resolve(feed.file) : path.resolve(resolvedRoot, feed.file);
           if (!isWithinDir(fAbs, resolvedRoot)) throw new Error(`Feed file outside workspace: ${feed.file}`);
@@ -1159,18 +1321,23 @@ export async function scanAllConfiguredFeeds(root, {
           rawText = readFileBoundedSync(fAbs, MAX_LOCAL_FEED_BYTES, feed.name).toString('utf8');
           sourceLabel = path.relative(resolvedRoot, fAbs).replace(/\\/g, '/');
         } else {
-          const res = await fetchTextWithSafeRedirects(feed.url, { fetchImpl, lookupImpl });
-          if (res.status < 200 || res.status >= 300) {
-            throw new Error(`HTTP ${res.status}`);
-          }
+          const res = await fetchFeedWithCacheAndRetry(feed.url, {
+            httpCache,
+            cacheUpdates: write ? cacheUpdates : null,
+            fetchImpl,
+            lookupImpl,
+            retryDelayMs,
+          });
           rawText = res.text;
           sourceLabel = res.finalUrl;
+          fromCache = Boolean(res.fromCache);
         }
         const parsed = parseFeedText(rawText, { sourceUrl: feed.url || '' });
         perSourceResults[idx] = {
           status: 'fulfilled',
           feed,
           sourceLabel,
+          fromCache,
           items: parsed,
         };
       } catch (err) {
@@ -1186,6 +1353,9 @@ export async function scanAllConfiguredFeeds(root, {
   };
 
   await Promise.allSettled(Array.from({ length: Math.min(maxWorkers, enabledFeeds.length) }, () => worker()));
+  if (write && Object.keys(cacheUpdates).length > 0) {
+    saveFeedHttpCache(resolvedRoot, { ...httpCache, ...cacheUpdates }, { home });
+  }
 
   const sourceStatuses = [];
   const scored = [];
@@ -1193,8 +1363,10 @@ export async function scanAllConfiguredFeeds(root, {
   const seenCrossFeedFps = new Set();
   let totalScanned = 0;
   let filteredDuplicates = 0;
+  let filteredSeen = 0;
   let filteredBlacklist = 0;
   let filteredBudget = 0;
+  let filteredMinFit = 0;
 
   for (const outcome of perSourceResults) {
     if (!outcome) continue;
@@ -1204,6 +1376,7 @@ export async function scanAllConfiguredFeeds(root, {
         ok: false,
         scanned: 0,
         kept: 0,
+        cached: false,
         error: outcome.error,
       });
       continue;
@@ -1223,6 +1396,16 @@ export async function scanAllConfiguredFeeds(root, {
         filteredDuplicates++;
         continue;
       }
+
+      const prevSeen = uKey && isObj(seenMemory[uKey]) ? seenMemory[uKey] : null;
+      if (!includeSeen && prevSeen) {
+        const seenPriorDay = typeof prevSeen.first_seen_date === 'string' && prevSeen.first_seen_date < today;
+        if (freshOnly || seenPriorDay) {
+          filteredSeen++;
+          continue;
+        }
+      }
+
       if (uKey) seenCrossFeedUrls.add(uKey);
       if (fp) seenCrossFeedFps.add(fp);
 
@@ -1237,6 +1420,10 @@ export async function scanAllConfiguredFeeds(root, {
       }
 
       const fit = scoreFeedItem(item, brief);
+      if (effMinFit !== null && fit.score < effMinFit) {
+        filteredMinFit++;
+        continue;
+      }
       keptFromSource++;
       scored.push({
         source_name: outcome.feed.name,
@@ -1247,6 +1434,7 @@ export async function scanAllConfiguredFeeds(root, {
         posted_at: item.posted_at,
         fit_score: fit.score,
         matched_skills: fit.matched_skills,
+        ...(prevSeen ? { seen_today: true } : {}),
         ...(fit.unverified_required.length ? { unverified_required: fit.unverified_required } : {}),
         ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
         snippet: item.snippet.slice(0, 160),
@@ -1258,6 +1446,7 @@ export async function scanAllConfiguredFeeds(root, {
       ok: true,
       scanned: outcome.items.length,
       kept: keptFromSource,
+      cached: Boolean(outcome.fromCache),
       error: null,
     });
   }
@@ -1265,24 +1454,34 @@ export async function scanAllConfiguredFeeds(root, {
   scored.sort((a, b) => b.fit_score - a.fit_score);
   const topItems = scored.slice(0, topN).map((it, i) => ({ rank: i + 1, ...it }));
 
-  const today = new Date().toISOString().slice(0, 10);
   const digestPath = path.join(resolvedRoot, 'logs', 'radar', `${today}.md`);
   if (write) {
-    const mdLines = [
-      `# Veycraft Daily Opportunity Radar — ${today}`,
-      '',
-      '> `UNTRUSTED_EXTERNAL_DATA`: Review every listing manually before drafting or approving any bid or application. Zero automatic submissions occur.',
-      '',
+    const nowIso = new Date().toISOString();
+    const updatedSeen = { ...seenMemory };
+    for (const it of topItems) {
+      const uKey = canonicalUrlKey(it.url);
+      if (!uKey) continue;
+      const existing = isObj(updatedSeen[uKey]) ? updatedSeen[uKey] : null;
+      updatedSeen[uKey] = {
+        first_seen_date: existing?.first_seen_date || today,
+        last_seen_at: nowIso,
+        title: it.title,
+        fit_score: it.fit_score,
+      };
+    }
+    saveRadarSeenMemory(resolvedRoot, updatedSeen, { home });
+
+    const sectionLines = [
       `- **Enabled Sources:** ${enabledFeeds.length} (OK: ${sourceStatuses.filter(s => s.ok).length}, Failed: ${sourceStatuses.filter(s => !s.ok).length}, Peak Concurrency: ${peakConcurrency})`,
-      `- **Scanned:** ${totalScanned} | **Duplicates Filtered:** ${filteredDuplicates} | **Blacklist Filtered:** ${filteredBlacklist} | **Below Budget:** ${filteredBudget} | **Top Shortlist:** ${topItems.length}`,
+      `- **Scanned:** ${totalScanned} | **Duplicates Filtered:** ${filteredDuplicates} | **Prior Seen Filtered:** ${filteredSeen} | **Blacklist Filtered:** ${filteredBlacklist} | **Below Budget:** ${filteredBudget} | **Below Min Fit:** ${filteredMinFit} | **Top Shortlist:** ${topItems.length}`,
       '',
-      '## Source Health',
+      '### Source Health',
       '',
       '| Source | Status | Scanned | Kept | Notes |',
       '|---|---|---|---|---|',
-      ...sourceStatuses.map(s => `| ${escapeMdCell(s.name)} | ${s.ok ? 'OK' : 'FAILED'} | ${s.scanned} | ${s.kept} | ${escapeMdCell(s.error || '—')} |`),
+      ...sourceStatuses.map(s => `| ${escapeMdCell(s.name)} | ${s.ok ? (s.cached ? 'OK (304 cache)' : 'OK') : 'FAILED'} | ${s.scanned} | ${s.kept} | ${escapeMdCell(s.error || '—')} |`),
       '',
-      '## Ranked Shortlist',
+      '### Ranked Shortlist',
       '',
       '| # | Fit | Source | Title | Budget | Matched Skills | URL | Flags |',
       '|---|---|---|---|---|---|---|---|',
@@ -1293,7 +1492,40 @@ export async function scanAllConfiguredFeeds(root, {
         : ['| — | — | — | No new matching items found | — | — | — | — |']),
       '',
     ];
-    writeAtomic(digestPath, mdLines.join('\n'), { boundary: resolvedRoot, home });
+
+    let existingDigest = '';
+    if (fs.existsSync(digestPath)) {
+      try {
+        refuseSymlink(digestPath, resolvedRoot, home);
+        existingDigest = fs.readFileSync(digestPath, 'utf8');
+      } catch {
+        existingDigest = '';
+      }
+    }
+
+    if (existingDigest && existingDigest.includes(`# Veycraft Daily Opportunity Radar — ${today}`)) {
+      const appended = [
+        existingDigest.trimEnd(),
+        '',
+        '---',
+        '',
+        `## Scan Run — ${nowIso.slice(11, 19)} UTC`,
+        '',
+        ...sectionLines,
+      ].join('\n');
+      writeAtomic(digestPath, appended, { boundary: resolvedRoot, home });
+    } else {
+      const freshDoc = [
+        `# Veycraft Daily Opportunity Radar — ${today}`,
+        '',
+        '> `UNTRUSTED_EXTERNAL_DATA`: Review every listing manually before drafting or approving any bid or application. Zero automatic submissions occur.',
+        '',
+        `## Scan Run — ${nowIso.slice(11, 19)} UTC`,
+        '',
+        ...sectionLines,
+      ].join('\n');
+      writeAtomic(digestPath, freshDoc, { boundary: resolvedRoot, home });
+    }
   }
 
   return {
@@ -1308,8 +1540,10 @@ export async function scanAllConfiguredFeeds(root, {
     peak_concurrency: peakConcurrency,
     total_scanned: totalScanned,
     filtered_duplicates: filteredDuplicates,
+    filtered_seen: filteredSeen,
     filtered_blacklist: filteredBlacklist,
     filtered_budget: filteredBudget,
+    filtered_min_fit: filteredMinFit,
     returned_count: topItems.length,
     source_statuses: sourceStatuses,
     items: topItems,
@@ -1650,7 +1884,10 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
               ? [baselinePdf.ok ? `Baseline PDF (${baselinePdf.cached ? 'cached' : 'generated'}): ${baselinePdf.pdf_path} (${baselinePdf.bytes} bytes)` : `Baseline PDF skipped: ${baselinePdf.reason}`]
               : []),
           ]
-        : [`Brief not ready: ${res.reason}`],
+        : [
+            `Brief not ready: ${res.reason}`,
+            ...(res.hint ? [`Hint: ${res.hint}`] : []),
+          ],
     };
   }
 
@@ -1729,6 +1966,9 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
     let top = 10;
     let topExplicit = false;
     let minBudget = null;
+    let minFit = null;
+    let freshOnly = false;
+    let includeSeen = false;
     let concurrency = 4;
     let write = true;
     for (let i = 0; i < args.length; i++) {
@@ -1737,6 +1977,8 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
       else if (a === '--help' || a === '-h') help = true;
       else if (a === '--all') all = true;
       else if (a === '--no-write') write = false;
+      else if (a === '--fresh-only') freshOnly = true;
+      else if (a === '--include-seen') includeSeen = true;
       else if (a === '--config') {
         configPath = args[++i];
         if (!configPath || configPath.startsWith('-')) throw new Error('Option --config requires a workspace path to feeds.yaml.');
@@ -1755,6 +1997,11 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         const rawMin = args[++i];
         if (!rawMin || !/^\d+(?:\.\d+)?$/.test(rawMin)) throw new Error(`Invalid --min-budget value: "${rawMin}".`);
         minBudget = Number(rawMin);
+      } else if (a === '--min-fit') {
+        const rawFit = args[++i];
+        const fitNum = rawFit !== undefined && /^\d+$/.test(rawFit) ? Number(rawFit) : NaN;
+        if (!Number.isInteger(fitNum) || fitNum < 0 || fitNum > 100) throw new Error(`Invalid --min-fit value (must be 0..100): "${rawFit}".`);
+        minFit = fitNum;
       } else if (a === '--concurrency') {
         const rawConc = args[++i];
         if (!rawConc || !/^[1-4]$/.test(rawConc)) throw new Error(`Invalid --concurrency value (must be 1..4): "${rawConc}".`);
@@ -1768,8 +2015,8 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         json: false,
         exitCode: 0,
         lines: [
-          'Usage: veycraft feed-scan (--all [--config <feeds.yaml>] [--concurrency 1..4] [--no-write] | --url <https-url> | --file <path>) [--top <n>] [--min-budget <n>] [--json]',
-          'Zero-token local RSS/Atom/JSON feed scanner with SEC-01 SSRF protection, bounded concurrency (max 4), deduplication, daily logs/radar/YYYY-MM-DD.md digest, and local Fit Score (0-100) ranking.',
+          'Usage: veycraft feed-scan (--all [--config <feeds.yaml>] [--concurrency 1..4] [--fresh-only | --include-seen] [--no-write] | --url <https-url> | --file <path>) [--top <n>] [--min-budget <n>] [--min-fit <0..100>] [--json]',
+          'Zero-token local RSS/Atom/JSON feed scanner with SEC-01 SSRF protection, ETag conditional cache, 1x retry on 429/5xx, seen.json cross-day memory, non-destructive daily logs/radar/YYYY-MM-DD.md digest, and Fit Score (0-100) ranking.',
         ],
       };
     }
@@ -1779,6 +2026,9 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         configPath,
         top: topExplicit ? top : 15,
         minBudget,
+        minFit,
+        freshOnly,
+        includeSeen,
         concurrency,
         write,
         home,
@@ -1798,7 +2048,7 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         ],
       };
     }
-    const res = await scanPublicFeeds(root, { url, file, top, minBudget, home, cwd });
+    const res = await scanPublicFeeds(root, { url, file, top, minBudget, minFit, home, cwd });
     return {
       json,
       exitCode: 0,
