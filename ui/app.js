@@ -254,7 +254,7 @@ function renderOverview() {
   const panel = document.getElementById('view-overview');
   if (!panel || !state.overview) return;
 
-  const { meta, doctor, summary, next, ledger_health: ledgerHealth } = state.overview;
+  const { meta, doctor, summary, next, ledger_health: ledgerHealth, lifecycle_overview: lifecycleOverview } = state.overview;
   const docPayload = doctor.payload;
   const gates = docPayload.gates || { passed: 0, total: 4 };
   const funnel = summary?.funnel || { total_tracked: 0, submitted_count: 0 };
@@ -362,6 +362,73 @@ function renderOverview() {
   );
 
   nodes.push(h('div', { className: 'two-col' }, gatesCard, nextCard));
+
+  if (lifecycleOverview?.counts) {
+    const lc = lifecycleOverview.counts;
+    const followUpsList = Array.isArray(lifecycleOverview.follow_ups) ? lifecycleOverview.follow_ups : [];
+    const activityList = Array.isArray(lifecycleOverview.recent_activity) ? lifecycleOverview.recent_activity.slice(0, 8) : [];
+
+    const updateFuAction = async (triageId, payload) => {
+      try {
+        await apiPost('/api/followup/update', { id: triageId, ...payload });
+        showToast('Updated local follow-up status (no external message sent)');
+        await refreshAll();
+      } catch (err) {
+        showToast(`Follow-up error: ${err.message}`);
+      }
+    };
+
+    nodes.push(
+      h('div', { className: 'card' },
+        h('div', { className: 'card-header' },
+          h('h2', { className: 'card-title', text: 'Post-Submit Receipts, Lifecycle & Local Follow-Ups' }),
+          h('span', { className: 'pill pill-slate', text: 'Zero Auto-Submit · Zero Auto-Send' }),
+        ),
+        h('div', { className: 'kpi-grid' },
+          h('div', { className: 'kpi-card' }, h('div', { className: 'kpi-value', text: String(lc.applications_prepared || 0) }), h('div', { className: 'kpi-label', text: 'Prepared' })),
+          h('div', { className: 'kpi-card' }, h('div', { className: 'kpi-value', text: String(lc.confirmed_submissions || 0) }), h('div', { className: 'kpi-label', text: 'Confirmed Submissions' })),
+          h('div', { className: 'kpi-card' }, h('div', { className: 'kpi-value', text: String(lc.unconfirmed_submissions || 0) }), h('div', { className: 'kpi-label', text: 'Unconfirmed Submissions' })),
+          h('div', { className: 'kpi-card' }, h('div', { className: 'kpi-value', text: String(lc.failed_or_uncertain_attempts || 0) }), h('div', { className: 'kpi-label', text: 'Failed / Uncertain' })),
+          h('div', { className: 'kpi-card' }, h('div', { className: 'kpi-value', text: String(lc.follow_ups_due || 0) }), h('div', { className: 'kpi-label', text: 'Follow-Ups Due' })),
+        ),
+        followUpsList.length > 0
+          ? h('div', { className: 'list-stack' },
+              h('div', { className: 'field-label', text: 'Tracked Follow-Ups (User-Configured Rules Only — Never Sends Emails Automatically)' }),
+              followUpsList.slice(0, 6).map((fu) =>
+                h('div', { className: 'list-row' },
+                  h('div', null,
+                    h('div', { text: `${fu.company} — ${fu.role_title}` }),
+                    h('div', { className: 'subtitle', text: `Status: ${fu.follow_up_status} · Date: ${fu.suggested_follow_up_date || 'unscheduled'} (${fu.follow_up_date_source})${fu.user_notes ? ` · Note [user]: ${fu.user_notes}` : ''}` }),
+                  ),
+                  h('div', { className: 'filter-bar' },
+                    fu.follow_up_status !== 'completed'
+                      ? h('button', { className: 'btn btn-primary btn-sm', type: 'button', text: 'Mark Completed', onClick: () => updateFuAction(fu.triage_id, { status: 'completed' }) })
+                      : null,
+                    fu.follow_up_status !== 'not_needed' && fu.follow_up_status !== 'completed'
+                      ? h('button', { className: 'btn btn-sm', type: 'button', text: 'Postpone +7d', onClick: () => updateFuAction(fu.triage_id, { status: 'postponed', follow_up_days: 7 }) })
+                      : null,
+                    fu.follow_up_status !== 'not_needed'
+                      ? h('button', { className: 'btn btn-sm', type: 'button', text: 'Not Needed', onClick: () => updateFuAction(fu.triage_id, { status: 'not_needed' }) })
+                      : null,
+                  ),
+                ),
+              ),
+            )
+          : null,
+        activityList.length > 0
+          ? h('div', { className: 'list-stack' },
+              h('div', { className: 'field-label', text: 'Recent Lifecycle Activity (Confirmed Facts vs Observed Attempts vs User Notes)' }),
+              activityList.map((ev) =>
+                h('div', { className: 'list-row' },
+                  h('span', { text: ev.summary }),
+                  h('span', { className: statusPillClass(ev.fact_kind === 'confirmed_fact' ? 'ok' : (ev.fact_kind === 'user_note' ? 'info' : 'warn')), text: ev.fact_kind }),
+                ),
+              ),
+            )
+          : null,
+      ),
+    );
+  }
 
   const mcpSnippet = JSON.stringify({
     mcpServers: {

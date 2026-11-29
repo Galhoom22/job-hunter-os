@@ -43,6 +43,12 @@ import {
   readGuidedFillState,
   saveGuidedFillFieldOverrides,
 } from './guided-fill.mjs';
+import {
+  computePostSubmitOverview,
+  readSubmissionReceiptsIndex,
+  readApplicationFollowUp,
+  updateApplicationFollowUp,
+} from './post-submit.mjs';
 import { isObj } from './fs-safety.mjs';
 
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -532,6 +538,12 @@ export async function startUiServer({
         } catch {
           triageSummary = null;
         }
+        let lifecycleOverview = null;
+        try {
+          lifecycleOverview = computePostSubmitOverview(workspaceRoot, { home });
+        } catch {
+          lifecycleOverview = null;
+        }
 
         sendJson(res, 200, {
           ok: true,
@@ -552,6 +564,7 @@ export async function startUiServer({
           },
           summary,
           triage_summary: triageSummary,
+          lifecycle_overview: lifecycleOverview,
           next: nextQueue,
           ledger_health: {
             error: ledgerError,
@@ -656,15 +669,33 @@ export async function startUiServer({
         const loaded = job.resume_folder
           ? readGuidedFillState(workspaceRoot, job.resume_folder, { home })
           : { exists: false, state: null };
+        const receiptsLoaded = job.resume_folder
+          ? readSubmissionReceiptsIndex(workspaceRoot, job.resume_folder, { home })
+          : { exists: false, index: null };
+        const followUpLoaded = job.resume_folder
+          ? readApplicationFollowUp(workspaceRoot, job.resume_folder, { home })
+          : { exists: false, follow_up: null };
         sendJson(res, 200, {
           ok: true,
           exists: loaded.exists,
           job,
           review: loaded.state,
+          receipts: receiptsLoaded.exists ? receiptsLoaded.index : null,
+          follow_up: followUpLoaded.exists ? followUpLoaded.follow_up : null,
           submission_authorized: false,
           auto_submit: false,
           privacy_safe: true,
         }, { isHead });
+        return;
+      }
+
+      if (pathname === '/api/lifecycle') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
+          return;
+        }
+        const overview = computePostSubmitOverview(workspaceRoot, { home });
+        sendJson(res, 200, overview, { isHead });
         return;
       }
 
@@ -1009,6 +1040,36 @@ export async function startUiServer({
           if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
           if (msg.startsWith('preparation_not_started')) throw new HttpApiError(409, 'preparation_not_started', msg);
           throw new HttpApiError(400, 'guided_fill_overrides_failed', msg);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/followup/update') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'POST' } });
+          return;
+        }
+        const body = await readJsonBodyBounded(req);
+        if (typeof body.id !== 'string' || !body.id.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Field "id" must be a non-empty triage or job id.');
+        }
+        let result;
+        try {
+          result = updateApplicationFollowUp(workspaceRoot, {
+            id: body.id.trim(),
+            status: typeof body.status === 'string' ? body.status : null,
+            followUpDate: typeof body.follow_up_date === 'string' ? body.follow_up_date : null,
+            followUpDays: body.follow_up_days !== undefined && body.follow_up_days !== null ? Number(body.follow_up_days) : null,
+            note: typeof body.note === 'string' ? body.note : null,
+            nextPlannedAction: typeof body.next_planned_action === 'string' ? body.next_planned_action : null,
+          }, { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed updating follow-up.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          if (msg.startsWith('third_party_blocked')) throw new HttpApiError(403, 'third_party_blocked', msg);
+          if (msg.startsWith('application_not_prepared')) throw new HttpApiError(409, 'application_not_prepared', msg);
+          throw new HttpApiError(400, 'followup_update_failed', msg);
         }
         sendJson(res, 200, result);
         return;
