@@ -25,6 +25,11 @@ import {
   extractStructuredResumeData,
   summarizeResumeForBrief,
 } from './resume-data.mjs';
+import {
+  loadCandidateMatchContext,
+  matchCandidateToJob,
+  parseExplicitSalary,
+} from './job-matching.mjs';
 
 const TEMPLATE_PLACEHOLDER_RE = /\{\{[^{}\r\n]+\}\}|\[\s*(?:YOUR|INSERT|REPLACE|TODO)[^\]\r\n]*\]/i;
 const STARTER_SCAFFOLD_RE = /\b(?:Jane Doe|John Doe|YOUR_NAME|YOUR_EMAIL|your-handle|your-site|replace-with-database-id|Acme Fintech|Nile Commerce)\b|(?:reda@example\.com|spam-recruiting\.example|current-employer\.example)/i;
@@ -943,23 +948,43 @@ export function parseFeedText(rawText, { sourceUrl = '' } = {}) {
 
     return list.filter(isObj).map((row) => {
       const titleClean = sanitizeUntrustedSnippet(row.title || row.position || row.text || row.name || '', 110);
-      const descClean = sanitizeUntrustedSnippet(row.description || row.snippet || row.summary || row.body || '', 220);
+      const fullDescRaw = row.description || row.snippet || row.summary || row.body || '';
+      const descFullClean = sanitizeUntrustedSnippet(fullDescRaw, 2400);
+      const descClean = sanitizeUntrustedSnippet(fullDescRaw, 220);
       const companyClean = sanitizeUntrustedSnippet(row.company || row.company_name || row.organization || row.client || '', 60);
       const urlVal = String(row.url || row.apply_url || row.hostedUrl || row.link || '').trim();
       const budgetRaw = row.budget || row.salary || row.compensation || row.salary_max || row.salary_min || null;
+      const parsedSalary = budgetRaw !== null
+        ? parseExplicitSalary(budgetRaw, { isStructuredField: true, fallbackCurrency: row.salary_currency || row.currency || null })
+        : parseExplicitSalary(descFullClean.text, { isStructuredField: false });
       const tags = Array.isArray(row.tags)
-        ? row.tags.map(t => sanitizeUntrustedSnippet(t, 28).text).filter(Boolean).slice(0, 8)
+        ? row.tags.map(t => sanitizeUntrustedSnippet(t, 28).text).filter(Boolean).slice(0, 12)
         : [];
       return {
         title: titleClean.text,
         url: urlVal || null,
         company: companyClean.text || null,
-        budget_raw: budgetRaw ? String(budgetRaw).slice(0, 48) : null,
-        budget_num: parseBudgetNumber(budgetRaw),
+        location: typeof row.location === 'string' ? sanitizeUntrustedSnippet(row.location, 80).text : (typeof row.candidate_required_location === 'string' ? sanitizeUntrustedSnippet(row.candidate_required_location, 80).text : null),
+        ...(Array.isArray(row.locations) ? { locations: row.locations.map(l => sanitizeUntrustedSnippet(l, 60).text).filter(Boolean) } : {}),
+        ...(row.work_mode !== undefined ? { work_mode: row.work_mode } : {}),
+        ...(row.remote !== undefined ? { remote: row.remote } : {}),
+        ...(Array.isArray(row.required_skills) ? { required_skills: row.required_skills } : {}),
+        ...(Array.isArray(row.preferred_skills) ? { preferred_skills: row.preferred_skills } : {}),
+        ...(row.min_years !== undefined ? { min_years: row.min_years } : {}),
+        ...(row.seniority !== undefined ? { seniority: row.seniority } : {}),
+        ...(Array.isArray(row.required_languages) ? { required_languages: row.required_languages } : {}),
+        ...(Array.isArray(row.preferred_languages) ? { preferred_languages: row.preferred_languages } : {}),
+        ...(row.salary_min !== undefined ? { salary_min: row.salary_min } : {}),
+        ...(row.salary_max !== undefined ? { salary_max: row.salary_max } : {}),
+        ...(row.salary_currency !== undefined ? { salary_currency: row.salary_currency } : {}),
+        ...(row.currency !== undefined ? { currency: row.currency } : {}),
+        budget_raw: budgetRaw ? String(budgetRaw).slice(0, 48) : (parsedSalary?.raw || null),
+        budget_num: parsedSalary ? parsedSalary.max : parseBudgetNumber(budgetRaw),
         tags,
         posted_at: row.posted_at || row.date || row.publication_date || row.createdAt || row.posted || null,
+        description: descFullClean.text,
         snippet: descClean.text,
-        injection_flags: [...new Set([...titleClean.injection_flags, ...descClean.injection_flags])],
+        injection_flags: [...new Set([...titleClean.injection_flags, ...descFullClean.injection_flags])],
       };
     }).filter(item => item.title.length >= 3);
   }
@@ -971,20 +996,22 @@ export function parseFeedText(rawText, { sourceUrl = '' } = {}) {
     const titleClean = sanitizeUntrustedSnippet(extractXmlTag(block, 'title'), 110);
     const linkVal = decodeXmlHtmlEntities(extractXmlTag(block, 'link')).trim();
     const rawDesc = extractXmlTag(block, 'description') || extractXmlTag(block, 'summary') || extractXmlTag(block, 'content');
+    const descFullClean = sanitizeUntrustedSnippet(rawDesc, 2400);
     const descClean = sanitizeUntrustedSnippet(rawDesc, 220);
     const pubDate = extractXmlTag(block, 'pubDate') || extractXmlTag(block, 'updated') || extractXmlTag(block, 'published') || null;
     const author = sanitizeUntrustedSnippet(extractXmlTag(block, 'author') || extractXmlTag(block, 'dc:creator') || '', 60).text || null;
-    const budgetMatch = descClean.text.match(/(?:\$|€|£|USD|EUR|SAR|AED)\s?\d[\d,]*(?:\s*[-–]\s*(?:\$|€|£|USD|EUR|SAR|AED)?\s?\d[\d,]*)?/i);
+    const parsedSalary = parseExplicitSalary(descFullClean.text, { isStructuredField: false });
     return {
       title: titleClean.text,
       url: linkVal || (sourceUrl || null),
       company: author,
-      budget_raw: budgetMatch ? budgetMatch[0] : null,
-      budget_num: budgetMatch ? parseBudgetNumber(budgetMatch[0]) : null,
+      budget_raw: parsedSalary ? parsedSalary.raw : null,
+      budget_num: parsedSalary ? parsedSalary.max : null,
       tags: [],
       posted_at: pubDate,
+      description: descFullClean.text,
       snippet: descClean.text,
-      injection_flags: [...new Set([...titleClean.injection_flags, ...descClean.injection_flags])],
+      injection_flags: [...new Set([...titleClean.injection_flags, ...descFullClean.injection_flags])],
     };
   }).filter(item => item.title.length >= 3);
 }
@@ -1043,41 +1070,29 @@ export function loadExistingDedupKeys(root, { home = os.homedir() } = {}) {
   return { urlKeys, fpKeys };
 }
 
-function scoreFeedItem(item, brief) {
-  const stack = (brief?.core_stack || []).map(s => s.toLowerCase());
-  const forbidden = (brief?.forbidden_unverified_claims || []).map(s => s.toLowerCase());
-  const haystack = `${item.title} ${item.snippet} ${(item.tags || []).join(' ')}`.toLowerCase();
-
-  let matchedSkills = [];
-  for (const sk of stack) {
-    if (sk.length >= 2 && haystack.includes(sk)) matchedSkills.push(sk);
-  }
-  const missingForbidden = forbidden.filter(f => f.length >= 2 && haystack.includes(f));
-
-  // Score 0-100 deterministic rubric:
-  // Stack overlap up to 65 pts + budget stated/above floor 20 pts + freshness 15 pts - penalties
-  let score = stack.length > 0
-    ? Math.min(65, Math.round((matchedSkills.length / Math.min(stack.length, 4)) * 65))
-    : 45;
-  if (item.budget_num !== null) score += 20;
-  else score += 8;
-
-  if (item.posted_at) {
-    const ts = Date.parse(item.posted_at);
-    if (Number.isFinite(ts)) {
-      const ageDays = (Date.now() - ts) / (1000 * 60 * 60 * 24);
-      if (ageDays <= 3) score += 15;
-      else if (ageDays <= 14) score += 10;
-      else if (ageDays > 45) score -= 20;
-    } else if (/just now|today|\bh\b|\bmin|منذ\s+ساع/i.test(String(item.posted_at))) {
-      score += 15;
-    }
-  }
-  score -= missingForbidden.length * 15;
-  score -= (item.injection_flags?.length || 0) * 25;
-  score = Math.max(0, Math.min(100, score));
-
-  return { score, matched_skills: matchedSkills.slice(0, 6), unverified_required: missingForbidden };
+function scoreFeedItem(item, candidateOrBrief) {
+  const match = matchCandidateToJob(candidateOrBrief, item);
+  const matchedAll = [
+    ...(match.dimensions?.skills?.matched_required || []),
+    ...(match.dimensions?.skills?.matched_preferred || []),
+  ];
+  return {
+    score: match.score,
+    score_10: match.score_10,
+    confidence: match.confidence,
+    confidence_level: match.confidence_level,
+    recommendation: match.recommendation,
+    has_mandatory_failure: match.has_mandatory_failure,
+    matched_skills: [...new Set(matchedAll)].slice(0, 8),
+    missing_required_skills: match.missing_requirements?.required_skills || [],
+    missing_preferred_skills: match.missing_requirements?.preferred_skills || [],
+    unverified_required: match.dimensions?.skills?.forbidden_required || [],
+    mandatory_failures: match.mandatory_failures || [],
+    deal_breakers: match.deal_breakers || [],
+    unknown_or_unverified: match.unknown_or_unverified || [],
+    explanation: match.explanation,
+    dimensions: match.dimensions,
+  };
 }
 
 const MAX_SEEN_RADAR_ENTRIES = 2000;
@@ -1262,6 +1277,7 @@ export async function scanPublicFeeds(root, {
   const parsedItems = parseFeedText(rawText, { sourceUrl: url || '' });
   const briefResult = compileCandidateBrief(resolvedRoot, { write: false, home });
   const brief = briefResult.brief || null;
+  const candidateMatchCtx = loadCandidateMatchContext(resolvedRoot, { brief, home });
   const { urlKeys, fpKeys } = loadExistingDedupKeys(resolvedRoot, { home });
   const blacklist = (brief?.constraints?.blacklist || []).map(b => b.toLowerCase());
   const effMinBudget = Number.isFinite(minBudget) ? minBudget : (brief?.rate_floor?.min_budget ?? null);
@@ -1294,7 +1310,7 @@ export async function scanPublicFeeds(root, {
       continue;
     }
 
-    const fit = scoreFeedItem(item, brief);
+    const fit = scoreFeedItem(item, candidateMatchCtx);
     if (effMinFit !== null && fit.score < effMinFit) {
       filteredMinFit++;
       continue;
@@ -1306,14 +1322,29 @@ export async function scanPublicFeeds(root, {
       budget: item.budget_raw,
       posted_at: item.posted_at,
       fit_score: fit.score,
+      confidence: fit.confidence,
+      confidence_level: fit.confidence_level,
+      recommendation: fit.recommendation,
+      has_mandatory_failure: fit.has_mandatory_failure,
       matched_skills: fit.matched_skills,
+      ...(fit.missing_required_skills.length ? { missing_required_skills: fit.missing_required_skills } : {}),
+      ...(fit.missing_preferred_skills.length ? { missing_preferred_skills: fit.missing_preferred_skills } : {}),
+      ...(fit.deal_breakers.length ? { deal_breakers: fit.deal_breakers } : {}),
+      ...(fit.unknown_or_unverified.length ? { unknown_or_unverified: fit.unknown_or_unverified } : {}),
+      match_explanation: fit.explanation,
+      match_dimensions: fit.dimensions,
       ...(fit.unverified_required.length ? { unverified_required: fit.unverified_required } : {}),
       ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
       snippet: item.snippet.slice(0, 160),
     });
   }
 
-  scored.sort((a, b) => b.fit_score - a.fit_score);
+  scored.sort((a, b) =>
+    (Number(Boolean(a.has_mandatory_failure)) - Number(Boolean(b.has_mandatory_failure)))
+    || (b.fit_score - a.fit_score)
+    || ((b.confidence || 0) - (a.confidence || 0))
+    || String(a.title || '').localeCompare(String(b.title || '')),
+  );
   const topItems = scored.slice(0, topN).map((item, idx) => ({ rank: idx + 1, ...item }));
 
   return {
@@ -1418,6 +1449,7 @@ export async function scanAllConfiguredFeeds(root, {
 
   const briefResult = compileCandidateBrief(resolvedRoot, { write: false, home });
   const brief = briefResult.brief || null;
+  const candidateMatchCtx = loadCandidateMatchContext(resolvedRoot, { brief, home });
   const { urlKeys, fpKeys } = loadExistingDedupKeys(resolvedRoot, { home });
   const seenMemory = loadRadarSeenMemory(resolvedRoot, { home });
   const httpCache = write ? loadFeedHttpCache(resolvedRoot, { home }) : {};
@@ -1551,7 +1583,7 @@ export async function scanAllConfiguredFeeds(root, {
         continue;
       }
 
-      const fit = scoreFeedItem(item, brief);
+      const fit = scoreFeedItem(item, candidateMatchCtx);
       if (effMinFit !== null && fit.score < effMinFit) {
         filteredMinFit++;
         continue;
@@ -1565,7 +1597,17 @@ export async function scanAllConfiguredFeeds(root, {
         budget: item.budget_raw,
         posted_at: item.posted_at,
         fit_score: fit.score,
+        confidence: fit.confidence,
+        confidence_level: fit.confidence_level,
+        recommendation: fit.recommendation,
+        has_mandatory_failure: fit.has_mandatory_failure,
         matched_skills: fit.matched_skills,
+        ...(fit.missing_required_skills.length ? { missing_required_skills: fit.missing_required_skills } : {}),
+        ...(fit.missing_preferred_skills.length ? { missing_preferred_skills: fit.missing_preferred_skills } : {}),
+        ...(fit.deal_breakers.length ? { deal_breakers: fit.deal_breakers } : {}),
+        ...(fit.unknown_or_unverified.length ? { unknown_or_unverified: fit.unknown_or_unverified } : {}),
+        match_explanation: fit.explanation,
+        match_dimensions: fit.dimensions,
         ...(prevSeen ? { seen_today: true } : {}),
         ...(fit.unverified_required.length ? { unverified_required: fit.unverified_required } : {}),
         ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
@@ -1583,7 +1625,12 @@ export async function scanAllConfiguredFeeds(root, {
     });
   }
 
-  scored.sort((a, b) => b.fit_score - a.fit_score);
+  scored.sort((a, b) =>
+    (Number(Boolean(a.has_mandatory_failure)) - Number(Boolean(b.has_mandatory_failure)))
+    || (b.fit_score - a.fit_score)
+    || ((b.confidence || 0) - (a.confidence || 0))
+    || String(a.title || '').localeCompare(String(b.title || '')),
+  );
   const topItems = scored.slice(0, topN).map((it, i) => ({ rank: i + 1, ...it }));
 
   const digestPath = path.join(resolvedRoot, 'logs', 'radar', `${today}.md`);

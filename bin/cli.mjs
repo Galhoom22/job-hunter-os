@@ -68,6 +68,9 @@ import {
   runResumeDataCli,
 } from './resume-data.mjs';
 import {
+  runJobMatchCli,
+} from './job-matching.mjs';
+import {
   normalizePathForCompare,
   isSamePath,
   isObj,
@@ -128,6 +131,7 @@ let preSubmitArgs = [];
 let fastOpsArgs = [];
 let cdpArgs = [];
 let resumeArgs = [];
+let matchArgs = [];
 
 for (let i = 0; i < ARGV.length; i++) {
   if (positional[0] === 'career' && (positional[1] || '').toLowerCase() === 'sync') {
@@ -156,6 +160,10 @@ for (let i = 0; i < ARGV.length; i++) {
   }
   if (positional[0] === 'resume') {
     resumeArgs = ARGV.slice(i);
+    break;
+  }
+  if (positional[0] === 'match') {
+    matchArgs = ARGV.slice(i);
     break;
   }
   const a = ARGV[i];
@@ -2012,6 +2020,7 @@ Quick Start:
   veycraft route "<request>" [--json]              Route natural-language career task to minimal skills
   veycraft audit <cv.pdf|docx|md|txt|html|doc> [--share] Instant offline CV hygiene audit + PII-safe scorecard
   veycraft resume <extract|validate> <file> [--write] [--json] Local PDF/DOCX/MD/TXT/HTML structured resume extraction & schema validation
+  veycraft match <jd.txt|jd.md|job.json> [--json]  Deterministic structured candidate-to-job matching with provenance & deal-breakers
 
 Core & Verification Commands:
   veycraft verify <dir|file> [--facts <json|md>]   Validate deliverables, ledgers, checkpoints, CV versions & plans
@@ -2057,7 +2066,7 @@ try {
     throw new Error(`Node.js >= 22 is required (found ${process.versions.node}). Upgrade from https://nodejs.org/.`);
   }
   if (argErr) throw new Error(argErr);
-  const subHasHelp = [...fastOpsArgs, ...cdpArgs, ...resumeArgs, ...careerSyncArgs, ...careerWriteArgs, ...preSubmitArgs].some(a => a === '--help' || a === '-h');
+  const subHasHelp = [...fastOpsArgs, ...cdpArgs, ...resumeArgs, ...matchArgs, ...careerSyncArgs, ...careerWriteArgs, ...preSubmitArgs].some(a => a === '--help' || a === '-h');
   const isMutatingLocalCommand =
     command === 'init' ||
     command === 'onboard' ||
@@ -2149,6 +2158,18 @@ try {
   }
   else if (command === 'resume') {
     const res = runResumeDataCli(ROOT, resumeArgs, { home: HOME, cwd: process.cwd() });
+    if (res.json) {
+      console.log(JSON.stringify(res.data, null, 2));
+    } else {
+      for (const line of res.lines) {
+        if (res.exitCode !== 0) fail(line);
+        else info(line);
+      }
+    }
+    if (res.exitCode !== 0) process.exitCode = res.exitCode;
+  }
+  else if (command === 'match') {
+    const res = runJobMatchCli(ROOT, matchArgs, { home: HOME, cwd: process.cwd() });
     if (res.json) {
       console.log(JSON.stringify(res.data, null, 2));
     } else {
