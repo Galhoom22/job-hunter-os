@@ -31,6 +31,11 @@ import {
   inspectLedgerTransaction,
   parsePeriodSpec,
 } from './career-intelligence.mjs';
+import {
+  listTriageJobs,
+  setTriageDecision,
+  startApplicationPreparation,
+} from './job-triage.mjs';
 import { isObj } from './fs-safety.mjs';
 
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -514,6 +519,12 @@ export async function startUiServer({
         const lockInfo = inspectLedgerLock(workspaceRoot, { home });
         const txInfo = inspectLedgerTransaction(workspaceRoot, { home });
         const index = enumerateSafeWorkspaceIndex(workspaceRoot);
+        let triageSummary = null;
+        try {
+          triageSummary = listTriageJobs(workspaceRoot, { home }).summary;
+        } catch {
+          triageSummary = null;
+        }
 
         sendJson(res, 200, {
           ok: true,
@@ -533,6 +544,7 @@ export async function startUiServer({
             events: doctorSnap.events,
           },
           summary,
+          triage_summary: triageSummary,
           next: nextQueue,
           ledger_health: {
             error: ledgerError,
@@ -569,6 +581,30 @@ export async function startUiServer({
           env,
         });
         sendJson(res, 200, { ok: true, payload: snap.payload, events: snap.events }, { isHead });
+        return;
+      }
+
+      if (pathname === '/api/triage') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
+          return;
+        }
+        const stateFilter = parsedUrl.searchParams.get('state') || null;
+        const query = parsedUrl.searchParams.get('q') || null;
+        const mandatoryParam = parsedUrl.searchParams.get('mandatory_only');
+        const mandatoryOnly = mandatoryParam === '1' || mandatoryParam === 'true';
+        let triageData;
+        try {
+          triageData = listTriageJobs(workspaceRoot, {
+            home,
+            state: stateFilter,
+            query,
+            mandatoryOnly,
+          });
+        } catch (err) {
+          throw new HttpApiError(400, 'invalid_triage_query', err && err.message ? String(err.message) : 'Failed loading triage jobs.');
+        }
+        sendJson(res, 200, triageData, { isHead });
         return;
       }
 
@@ -796,6 +832,62 @@ export async function startUiServer({
           return;
         }
         throw new HttpApiError(400, 'missing_input', 'Provide either non-empty "text" or a workspace-relative "path".');
+      }
+
+      if (pathname === '/api/triage/decision') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'POST' } });
+          return;
+        }
+        const body = await readJsonBodyBounded(req);
+        if (typeof body.id !== 'string' || !body.id.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Field "id" must be a non-empty triage job id.');
+        }
+        if (typeof body.decision !== 'string' || !body.decision.trim()) {
+          throw new HttpApiError(400, 'invalid_decision', 'Field "decision" must be "shortlisted", "rejected", or "clear".');
+        }
+        let result;
+        try {
+          result = setTriageDecision(workspaceRoot, {
+            id: body.id.trim(),
+            decision: body.decision.trim(),
+            note: typeof body.note === 'string' ? body.note : null,
+          }, { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed saving triage decision.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          if (msg.startsWith('cannot_change_applied_job')) throw new HttpApiError(409, 'cannot_change_applied_job', msg);
+          throw new HttpApiError(400, 'triage_decision_failed', msg);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/triage/prepare') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'POST' } });
+          return;
+        }
+        const body = await readJsonBodyBounded(req);
+        if (typeof body.id !== 'string' || !body.id.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Field "id" must be a non-empty triage job id.');
+        }
+        let result;
+        try {
+          result = startApplicationPreparation(workspaceRoot, {
+            id: body.id.trim(),
+            note: typeof body.note === 'string' ? body.note : null,
+          }, { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed starting application preparation.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          if (msg.startsWith('must_shortlist_before_prepare') || msg.startsWith('already_applied')) {
+            throw new HttpApiError(409, 'triage_prepare_blocked', msg);
+          }
+          throw new HttpApiError(400, 'triage_prepare_failed', msg);
+        }
+        sendJson(res, 200, result);
+        return;
       }
 
       if (pathname === '/api/pre-submit') {

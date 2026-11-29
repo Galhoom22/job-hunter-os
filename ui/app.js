@@ -5,6 +5,10 @@ const state = {
   activeTab: 'overview',
   studioSubtab: 'route',
   overview: null,
+  triage: null,
+  triageStateFilter: 'all',
+  triageQuery: '',
+  triageMandatoryOnly: false,
   applications: null,
   analytics: null,
   analyticsPeriod: 'all',
@@ -220,9 +224,9 @@ async function apiPost(url, bodyObj) {
 
 function statusPillClass(levelOrStatus) {
   const s = String(levelOrStatus || '').toLowerCase();
-  if (s === 'ok' || s === 'applied' || s === 'offer' || s === 'pass') return 'pill pill-emerald';
-  if (s === 'interview' || s === 'assessment' || s === 'info' || s === 'prepared') return 'pill pill-blue';
-  if (s === 'warn' || s === 'needs_review' || s === 'dry_run' || s === 'discovered') return 'pill pill-amber';
+  if (s === 'ok' || s === 'applied' || s === 'offer' || s === 'pass' || s === 'shortlisted' || s === 'matched') return 'pill pill-emerald';
+  if (s === 'interview' || s === 'assessment' || s === 'info' || s === 'prepared' || s === 'preparing_application') return 'pill pill-blue';
+  if (s === 'warn' || s === 'needs_review' || s === 'review_needed' || s === 'dry_run' || s === 'discovered' || s === 'new') return 'pill pill-amber';
   if (s === 'fail' || s === 'failed' || s === 'aborted' || s === 'rejected') return 'pill pill-rose';
   return 'pill pill-slate';
 }
@@ -234,10 +238,11 @@ function switchTab(tabName) {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
   }
-  for (const name of ['overview', 'kanban', 'analytics', 'studio', 'skills']) {
+  for (const name of ['overview', 'triage', 'kanban', 'analytics', 'studio', 'skills']) {
     const panel = document.getElementById(`view-${name}`);
     if (panel) panel.classList.toggle('hidden', name !== tabName);
   }
+  if (tabName === 'triage' && !state.triage) loadTriage();
   if (tabName === 'kanban' && !state.applications) loadKanban();
   if (tabName === 'analytics' && !state.analytics) loadAnalytics(state.analyticsPeriod);
   if (tabName === 'studio') renderStudio();
@@ -409,6 +414,373 @@ function renderOverview() {
   );
 
   panel.replaceChildren(...nodes);
+}
+
+// ---------------- VIEW 1B: DISCOVERY & TRIAGE ----------------
+function formatExperienceSummary(exp) {
+  if (!exp) return 'Unknown';
+  const yrs = exp.candidate_relevant_years !== null && exp.candidate_relevant_years !== undefined
+    ? `${exp.candidate_relevant_years}y relevant (${exp.experience_provenance || 'unverified'})`
+    : `unverified (${exp.experience_provenance || 'unverified'})`;
+  const req = exp.job_min_years !== null && exp.job_min_years !== undefined ? `vs ${exp.job_min_years}+ yrs req` : 'no min yrs';
+  const sen = exp.seniority_compatibility ? ` · seniority: ${exp.seniority_compatibility}` : '';
+  return `${yrs} ${req}${sen}`;
+}
+
+function formatLocationSummary(loc, fallbackLocation) {
+  if (!loc) return fallbackLocation || 'Unspecified';
+  const mode = loc.job_work_mode && loc.job_work_mode !== 'unspecified' ? loc.job_work_mode : 'unspecified mode';
+  const places = Array.isArray(loc.job_locations) && loc.job_locations.length ? ` (${loc.job_locations.join(', ')})` : (fallbackLocation ? ` (${fallbackLocation})` : '');
+  const status = loc.status ? ` — ${loc.status}` : '';
+  return `${mode}${places}${status}`;
+}
+
+function formatSalarySummary(sal, fallbackBudget) {
+  if (!sal) return fallbackBudget || 'Not stated (unknown)';
+  const range = sal.job_salary?.raw || fallbackBudget || null;
+  if (sal.status === 'unknown' || !range) return 'Not stated (unknown — not penalized as mismatch)';
+  return `${range} (${sal.status})`;
+}
+
+async function applyTriageDecision(jobId, decision, reopenDrawer = false) {
+  try {
+    const res = await apiPost('/api/triage/decision', { id: jobId, decision });
+    showToast(`Saved decision: ${res.job.triage_state_label} (no auto-submission)`);
+    await loadTriage();
+    if (reopenDrawer && state.triage) {
+      const updated = (state.triage.items || []).find((j) => j.id === jobId);
+      if (updated) openTriageDrawer(updated);
+    }
+  } catch (err) {
+    showToast(`Decision error: ${err.message}`);
+  }
+}
+
+async function triggerTriagePreparation(jobId) {
+  try {
+    const res = await apiPost('/api/triage/prepare', { id: jobId });
+    showToast(`Preparation started -> ${res.application.job_id} (approval still required before submit)`);
+    state.applications = null;
+    await loadTriage();
+    const updated = (state.triage?.items || []).find((j) => j.id === jobId);
+    if (updated) openTriageDrawer(updated, res.next_steps);
+  } catch (err) {
+    showToast(`Prepare error: ${err.message}`);
+  }
+}
+
+async function loadTriage() {
+  const panel = document.getElementById('view-triage');
+  if (!panel) return;
+  panel.replaceChildren(h('div', { className: 'card', text: 'Loading unified discovery & triage queue...' }));
+  try {
+    state.triage = await apiGet('/api/triage');
+    renderTriage();
+  } catch (err) {
+    panel.replaceChildren(h('div', { className: 'banner banner-error', text: `Failed loading triage queue: ${err.message}` }));
+  }
+}
+
+function openTriageDrawer(job, nextSteps = null) {
+  const drawer = document.getElementById('detail-drawer');
+  if (!drawer) return;
+  const m = job.match || {};
+  const matchedReq = m.matched_required_skills || [];
+  const missingReq = m.missing_required_skills || [];
+  const missingPref = m.missing_preferred_skills || [];
+  const mandatoryFailures = m.mandatory_failures || [];
+  const dealBreakers = m.deal_breakers || [];
+  const unknownItems = m.unknown_or_unverified || [];
+  const sources = Array.isArray(job.sources) ? job.sources : [];
+  const sourceUrls = Array.isArray(job.source_urls) ? job.source_urls : (job.url ? [job.url] : []);
+
+  drawer.classList.remove('hidden');
+  drawer.replaceChildren(
+    h('div', { className: 'card-header' },
+      h('div', null,
+        h('h2', { className: 'card-title', text: `${job.company} — ${job.title}` }),
+        h('div', { className: 'subtitle', text: `${job.id} · ${job.platform}` }),
+      ),
+      h('button', { className: 'btn btn-sm', text: 'Close', onClick: () => drawer.classList.add('hidden') }),
+    ),
+    h('div', { className: 'filter-bar' },
+      h('span', { className: statusPillClass(job.triage_state), text: job.triage_state_label || job.triage_state }),
+      h('span', { className: m.has_mandatory_failure ? 'pill pill-rose' : 'pill pill-emerald', text: `Match: ${m.score ?? 0}/100 (${m.score_10 ?? 0}/10)` }),
+      h('span', { className: 'pill pill-blue', text: `Confidence: ${m.confidence ?? 0}% (${m.confidence_level || 'low'})` }),
+      sources.length > 1 ? h('span', { className: 'pill pill-slate', text: `Merged from ${sources.length} feeds` }) : null,
+      job.user_decision ? h('span', { className: 'pill pill-slate', text: `Decision saved: ${job.user_decision}` }) : null,
+    ),
+    (m.has_mandatory_failure || mandatoryFailures.length > 0 || dealBreakers.length > 0)
+      ? h('div', { className: 'banner banner-error' },
+          h('strong', { text: 'Mandatory Failures & Potential Deal-Breakers (Always Kept Visible)' }),
+          h('ul', null, [...new Set([...mandatoryFailures, ...dealBreakers])].map((msg) => h('li', { text: msg }))),
+        )
+      : null,
+    m.explanation?.summary
+      ? h('div', { className: 'card' },
+          h('h3', { className: 'card-title', text: 'Match Summary' }),
+          h('p', { className: 'muted-text', text: m.explanation.summary }),
+        )
+      : null,
+    h('div', { className: 'card' },
+      h('h3', { className: 'card-title', text: 'User Decision & Application Workflow Boundary' }),
+      h('p', { className: 'muted-text', text: 'High match scores never auto-shortlist or auto-submit. Final application submission always requires explicit, per-application human approval.' }),
+      h('div', { className: 'filter-bar' },
+        job.can_shortlist
+          ? h('button', { className: 'btn btn-primary btn-sm', text: 'Shortlist Job', onClick: () => applyTriageDecision(job.id, 'shortlisted', true) })
+          : null,
+        job.can_reject
+          ? h('button', { className: 'btn btn-danger btn-sm', text: 'Reject Job', onClick: () => applyTriageDecision(job.id, 'rejected', true) })
+          : null,
+        job.user_decision && job.triage_state !== 'applied'
+          ? h('button', { className: 'btn btn-sm', text: 'Clear Decision', onClick: () => applyTriageDecision(job.id, 'clear', true) })
+          : null,
+        job.can_prepare
+          ? h('button', { className: 'btn btn-primary btn-sm', text: 'Start Preparation (No Submit)', onClick: () => triggerTriagePreparation(job.id) })
+          : null,
+      ),
+      job.triage_state === 'preparing_application'
+        ? h('div', { className: 'list-stack' },
+            job.linked_job_id ? h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Linked Ledger Job ID' }), h('code', { className: 'md-inline-code', text: job.linked_job_id })) : null,
+            job.resume_folder ? h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Resume Folder' }), h('code', { className: 'md-inline-code', text: job.resume_folder })) : null,
+            h('div', { className: 'filter-bar' },
+              h('button', {
+                className: 'btn btn-sm',
+                text: 'Copy /tailor-cv Command',
+                onClick: () => copyText(nextSteps?.tailor_command || (job.url ? `/tailor-cv ${job.url}` : `/tailor-cv "${job.company} — ${job.title}"`), 'Copied /tailor-cv command'),
+              }),
+              job.linked_job_id
+                ? h('button', {
+                    className: 'btn btn-sm',
+                    text: 'Copy Prepare Verification Cmd',
+                    onClick: () => copyText(nextSteps?.prepare_command || `veycraft career prepare --job-id ${job.linked_job_id}`, 'Copied prepare command'),
+                  })
+                : null,
+            ),
+          )
+        : null,
+    ),
+    h('div', { className: 'card' },
+      h('h3', { className: 'card-title', text: 'Skills Breakdown' }),
+      h('div', { className: 'field-label', text: 'Matched Required Skills' }),
+      h('div', { className: 'filter-bar' },
+        matchedReq.length > 0
+          ? matchedReq.map((s) => h('span', { className: 'pill pill-emerald', text: s }))
+          : h('span', { className: 'muted-text', text: 'None matched explicitly' }),
+      ),
+      h('div', { className: 'field-label', text: 'Missing Required Skills' }),
+      h('div', { className: 'filter-bar' },
+        missingReq.length > 0
+          ? missingReq.map((s) => h('span', { className: 'pill pill-rose', text: s }))
+          : h('span', { className: 'muted-text', text: 'None missing' }),
+      ),
+      h('div', { className: 'field-label', text: 'Missing Preferred Skills' }),
+      h('div', { className: 'filter-bar' },
+        missingPref.length > 0
+          ? missingPref.map((s) => h('span', { className: 'pill pill-amber', text: s }))
+          : h('span', { className: 'muted-text', text: 'None missing' }),
+      ),
+    ),
+    h('div', { className: 'card' },
+      h('h3', { className: 'card-title', text: 'Compatibility Breakdown' }),
+      h('div', { className: 'list-stack' },
+        h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Relevant Experience & Seniority' }), h('span', { text: formatExperienceSummary(m.experience) })),
+        h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Location & Work Mode' }), h('span', { text: formatLocationSummary(m.location, job.location) })),
+        h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Salary Status' }), h('span', { text: formatSalarySummary(m.salary, job.budget) })),
+      ),
+    ),
+    unknownItems.length > 0
+      ? h('div', { className: 'card' },
+          h('h3', { className: 'card-title', text: 'Unknown or Unverified Information' }),
+          h('ul', null, unknownItems.map((u) => h('li', { text: u }))),
+        )
+      : null,
+    h('div', { className: 'card' },
+      h('h3', { className: 'card-title', text: 'Original Job Sources & URLs' }),
+      h('div', { className: 'list-stack' },
+        sources.map((src) =>
+          h('div', { className: 'list-row' },
+            h('div', null,
+              h('div', { text: src.feed_name || 'Feed Source' }),
+              src.external_id ? h('div', { className: 'subtitle', text: `ID: ${src.external_id}` }) : null,
+            ),
+            src.item_url
+              ? h('a', { className: 'btn btn-sm', href: src.item_url, text: 'Open Source URL' })
+              : h('span', { className: 'muted-text', text: 'No URL' }),
+          ),
+        ),
+        sources.length === 0 && sourceUrls.length > 0
+          ? sourceUrls.map((u) => h('div', { className: 'list-row' }, h('span', { text: 'Posting URL' }), h('a', { className: 'btn btn-sm', href: u, text: 'Open URL' })))
+          : null,
+      ),
+    ),
+  );
+}
+
+function renderTriage() {
+  const panel = document.getElementById('view-triage');
+  if (!panel || !state.triage) return;
+
+  const { summary, items = [], states = [] } = state.triage;
+  const q = state.triageQuery.trim().toLowerCase();
+
+  const matchesFilter = (job) => {
+    if (state.triageStateFilter !== 'all' && job.triage_state !== state.triageStateFilter) return false;
+    if (state.triageMandatoryOnly && !job.match?.has_mandatory_failure) return false;
+    if (!q) return true;
+    const m = job.match || {};
+    return (
+      String(job.title || '').toLowerCase().includes(q) ||
+      String(job.company || '').toLowerCase().includes(q) ||
+      String(job.location || '').toLowerCase().includes(q) ||
+      String(job.platform || '').toLowerCase().includes(q) ||
+      (m.matched_required_skills || []).some((s) => s.toLowerCase().includes(q)) ||
+      (m.missing_required_skills || []).some((s) => s.toLowerCase().includes(q))
+    );
+  };
+
+  const kpis = h('div', { className: 'kpi-grid' },
+    h('div', { className: 'kpi-card' },
+      h('div', { className: 'kpi-value', text: String(summary.total || 0) }),
+      h('div', { className: 'kpi-label', text: 'Discovered Unique Jobs' }),
+      h('div', { className: 'kpi-sub', text: `${summary.multi_source_deduped_count || 0} merged across multiple feeds` }),
+    ),
+    h('div', { className: 'kpi-card' },
+      h('div', { className: 'kpi-value', text: String(summary.by_state?.shortlisted || 0) }),
+      h('div', { className: 'kpi-label', text: 'Shortlisted by You' }),
+      h('div', { className: 'kpi-sub', text: 'Ready for CV tailoring & prep' }),
+    ),
+    h('div', { className: 'kpi-card' },
+      h('div', { className: 'kpi-value', text: String((summary.by_state?.review_needed || 0)) }),
+      h('div', { className: 'kpi-label', text: 'Review Needed' }),
+      h('div', { className: 'kpi-sub', text: `${summary.mandatory_failures_count || 0} with mandatory failures visible` }),
+    ),
+    h('div', { className: 'kpi-card' },
+      h('div', { className: 'kpi-value', text: String((summary.by_state?.preparing_application || 0) + (summary.by_state?.applied || 0)) }),
+      h('div', { className: 'kpi-label', text: 'Preparing / Applied' }),
+      h('div', { className: 'kpi-sub', text: `${summary.by_state?.preparing_application || 0} preparing · ${summary.by_state?.applied || 0} applied` }),
+    ),
+  );
+
+  const statePills = h('div', { className: 'filter-bar' },
+    h('button', {
+      className: `subtab-btn ${state.triageStateFilter === 'all' ? 'active' : ''}`,
+      type: 'button',
+      text: `All (${summary.total || 0})`,
+      onClick: () => { state.triageStateFilter = 'all'; renderTriage(); },
+    }),
+    states.map((st) =>
+      h('button', {
+        className: `subtab-btn ${state.triageStateFilter === st.id ? 'active' : ''}`,
+        type: 'button',
+        text: `${st.label} (${st.count})`,
+        onClick: () => { state.triageStateFilter = st.id; renderTriage(); },
+      }),
+    ),
+  );
+
+  const filterBar = h('div', { className: 'filter-bar' },
+    h('input', {
+      className: 'input',
+      type: 'text',
+      placeholder: 'Filter by title, company, skill, location, platform...',
+      value: state.triageQuery,
+      onInput: (e) => { state.triageQuery = e.target.value; renderTriageListOnly(); },
+    }),
+    h('button', {
+      className: `subtab-btn ${state.triageMandatoryOnly ? 'active' : ''}`,
+      type: 'button',
+      text: `Mandatory Failures Only (${summary.mandatory_failures_count || 0})`,
+      onClick: () => { state.triageMandatoryOnly = !state.triageMandatoryOnly; renderTriage(); },
+    }),
+  );
+
+  const listMount = h('div', { id: 'triage-list-mount' });
+  panel.replaceChildren(kpis, statePills, filterBar, listMount);
+
+  function renderTriageListOnly() {
+    const mount = document.getElementById('triage-list-mount');
+    if (!mount) return;
+    const visible = items.filter(matchesFilter);
+    if (visible.length === 0) {
+      mount.replaceChildren(
+        h('div', { className: 'card' },
+          h('h2', { className: 'card-title', text: items.length === 0 ? 'No Discovered Jobs in Triage Queue Yet' : 'No Jobs Match Current Filter' }),
+          h('p', { className: 'muted-text', text: items.length === 0 ? 'Run `veycraft feed-scan --all` or `veycraft feed-scan --url <feed>` to discover, deduplicate, and score jobs into this unified triage view.' : 'Clear search or switch state filters to view all discovered jobs.' }),
+        ),
+      );
+      return;
+    }
+
+    const cards = visible.map((job) => {
+      const m = job.match || {};
+      const matchedReq = m.matched_required_skills || [];
+      const missingReq = m.missing_required_skills || [];
+      const missingPref = m.missing_preferred_skills || [];
+      const mandatoryFailures = m.mandatory_failures || [];
+      const dealBreakers = m.deal_breakers || [];
+      const unknownItems = m.unknown_or_unverified || [];
+      const sources = Array.isArray(job.sources) ? job.sources : [];
+
+      return h('div', { className: `card triage-card ${m.has_mandatory_failure ? 'triage-card-alert' : ''}` },
+        h('div', { className: 'card-header' },
+          h('div', null,
+            h('h3', { className: 'card-title', text: `${job.company} — ${job.title}` }),
+            h('div', { className: 'subtitle', text: `${sources.map((s) => s.feed_name).join(' · ') || job.platform}${job.location ? ` · ${job.location}` : ''}` }),
+          ),
+          h('div', { className: 'filter-bar' },
+            h('span', { className: statusPillClass(job.triage_state), text: job.triage_state_label || job.triage_state }),
+            h('span', { className: m.has_mandatory_failure ? 'pill pill-rose' : 'pill pill-emerald', text: `${m.score ?? 0}/100` }),
+            h('span', { className: 'pill pill-blue', text: `${m.confidence ?? 0}% ${m.confidence_level || 'low'}` }),
+            sources.length > 1 ? h('span', { className: 'pill pill-slate', text: `${sources.length} sources` }) : null,
+          ),
+        ),
+        (m.has_mandatory_failure || mandatoryFailures.length > 0 || dealBreakers.length > 0)
+          ? h('div', { className: 'banner banner-error' },
+              h('strong', { text: 'Mandatory Failure / Deal-Breaker: ' }),
+              h('span', { text: [...new Set([...mandatoryFailures, ...dealBreakers])].join(' · ') }),
+            )
+          : null,
+        h('div', { className: 'triage-meta-grid' },
+          h('div', { className: 'triage-meta-box' },
+            h('div', { className: 'field-label', text: 'Experience & Seniority' }),
+            h('div', { text: formatExperienceSummary(m.experience) }),
+          ),
+          h('div', { className: 'triage-meta-box' },
+            h('div', { className: 'field-label', text: 'Location & Work Mode' }),
+            h('div', { text: formatLocationSummary(m.location, job.location) }),
+          ),
+          h('div', { className: 'triage-meta-box' },
+            h('div', { className: 'field-label', text: 'Salary Status' }),
+            h('div', { text: formatSalarySummary(m.salary, job.budget) }),
+          ),
+        ),
+        h('div', { className: 'filter-bar' },
+          matchedReq.slice(0, 6).map((s) => h('span', { className: 'pill pill-emerald', text: `+ ${s}` })),
+          missingReq.slice(0, 5).map((s) => h('span', { className: 'pill pill-rose', text: `Missing req: ${s}` })),
+          missingPref.slice(0, 4).map((s) => h('span', { className: 'pill pill-amber', text: `Missing pref: ${s}` })),
+          unknownItems.length > 0 ? h('span', { className: 'pill pill-slate', text: `${unknownItems.length} unknown/unverified` }) : null,
+        ),
+        h('div', { className: 'triage-actions' },
+          h('button', { className: 'btn btn-sm', type: 'button', text: 'Inspect Full Match', onClick: () => openTriageDrawer(job) }),
+          job.url ? h('a', { className: 'btn btn-sm', href: job.url, text: 'Open Original URL' }) : null,
+          job.can_shortlist
+            ? h('button', { className: 'btn btn-primary btn-sm', type: 'button', text: 'Shortlist', onClick: () => applyTriageDecision(job.id, 'shortlisted') })
+            : null,
+          job.can_reject
+            ? h('button', { className: 'btn btn-danger btn-sm', type: 'button', text: 'Reject', onClick: () => applyTriageDecision(job.id, 'rejected') })
+            : null,
+          job.can_prepare
+            ? h('button', { className: 'btn btn-primary btn-sm', type: 'button', text: 'Start Preparation', onClick: () => triggerTriagePreparation(job.id) })
+            : null,
+        ),
+      );
+    });
+
+    mount.replaceChildren(h('div', { className: 'triage-grid' }, cards));
+  }
+
+  renderTriageListOnly();
 }
 
 // ---------------- VIEW 2: KANBAN ----------------
@@ -1087,6 +1459,7 @@ async function refreshAll() {
   try {
     state.overview = await apiGet('/api/overview');
     renderOverview();
+    if (state.activeTab === 'triage') await loadTriage();
     if (state.activeTab === 'kanban') await loadKanban();
     if (state.activeTab === 'analytics') await loadAnalytics(state.analyticsPeriod);
     if (state.activeTab === 'skills') await loadSkills();

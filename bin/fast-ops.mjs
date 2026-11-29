@@ -30,6 +30,12 @@ import {
   matchCandidateToJob,
   parseExplicitSalary,
 } from './job-matching.mjs';
+import {
+  computeJobIdentity,
+  areJobsDuplicates,
+  normalizeCanonicalPostingUrl,
+  upsertDiscoveredJobs,
+} from './job-triage.mjs';
 
 const TEMPLATE_PLACEHOLDER_RE = /\{\{[^{}\r\n]+\}\}|\[\s*(?:YOUR|INSERT|REPLACE|TODO)[^\]\r\n]*\]/i;
 const STARTER_SCAFFOLD_RE = /\b(?:Jane Doe|John Doe|YOUR_NAME|YOUR_EMAIL|your-handle|your-site|replace-with-database-id|Acme Fintech|Nile Commerce)\b|(?:reda@example\.com|spam-recruiting\.example|current-employer\.example)/i;
@@ -960,9 +966,12 @@ export function parseFeedText(rawText, { sourceUrl = '' } = {}) {
       const tags = Array.isArray(row.tags)
         ? row.tags.map(t => sanitizeUntrustedSnippet(t, 28).text).filter(Boolean).slice(0, 12)
         : [];
+      const rawExtId = row.external_id ?? row.requisition_id ?? row.req_id ?? row.job_id ?? row.provider_job_id ?? row.id ?? row.slug ?? null;
+      const extIdStr = rawExtId !== null && rawExtId !== undefined ? String(rawExtId).trim().slice(0, 120) : '';
       return {
         title: titleClean.text,
         url: urlVal || null,
+        ...(extIdStr ? { external_id: extIdStr } : {}),
         company: companyClean.text || null,
         location: typeof row.location === 'string' ? sanitizeUntrustedSnippet(row.location, 80).text : (typeof row.candidate_required_location === 'string' ? sanitizeUntrustedSnippet(row.candidate_required_location, 80).text : null),
         ...(Array.isArray(row.locations) ? { locations: row.locations.map(l => sanitizeUntrustedSnippet(l, 60).text).filter(Boolean) } : {}),
@@ -1000,11 +1009,15 @@ export function parseFeedText(rawText, { sourceUrl = '' } = {}) {
     const descClean = sanitizeUntrustedSnippet(rawDesc, 220);
     const pubDate = extractXmlTag(block, 'pubDate') || extractXmlTag(block, 'updated') || extractXmlTag(block, 'published') || null;
     const author = sanitizeUntrustedSnippet(extractXmlTag(block, 'author') || extractXmlTag(block, 'dc:creator') || '', 60).text || null;
+    const rawGuid = decodeXmlHtmlEntities(extractXmlTag(block, 'guid') || extractXmlTag(block, 'id')).trim();
+    const xmlLocation = sanitizeUntrustedSnippet(extractXmlTag(block, 'location') || '', 80).text || null;
     const parsedSalary = parseExplicitSalary(descFullClean.text, { isStructuredField: false });
     return {
       title: titleClean.text,
       url: linkVal || (sourceUrl || null),
+      ...(rawGuid && !/^https?:\/\//i.test(rawGuid) ? { external_id: rawGuid.slice(0, 120) } : {}),
       company: author,
+      ...(xmlLocation ? { location: xmlLocation } : {}),
       budget_raw: parsedSalary ? parsedSalary.raw : null,
       budget_num: parsedSalary ? parsedSalary.max : null,
       tags: [],
@@ -1228,6 +1241,7 @@ export async function scanPublicFeeds(root, {
   top = 10,
   minBudget = null,
   minFit = null,
+  write = true,
   fetchImpl = null,
   lookupImpl = undefined,
   retryDelayMs = 150,
@@ -1288,16 +1302,28 @@ export async function scanPublicFeeds(root, {
   let filteredMinFit = 0;
   const effMinFit = Number.isFinite(minFit) ? minFit : null;
   const scored = [];
-  const seenLocal = new Set();
+  const acceptedIdentities = [];
 
   for (const item of parsedItems) {
     const uKey = canonicalUrlKey(item.url);
+    const normUrl = normalizeCanonicalPostingUrl(item.url);
     const fp = item.company ? `${item.company.toLowerCase()}::${item.title.toLowerCase()}` : null;
-    if ((uKey && (urlKeys.has(uKey) || seenLocal.has(uKey))) || (fp && fpKeys.has(fp))) {
+    if ((uKey && urlKeys.has(uKey)) || (normUrl && urlKeys.has(normUrl)) || (fp && fpKeys.has(fp))) {
       filteredDuplicates++;
       continue;
     }
-    if (uKey) seenLocal.add(uKey);
+
+    const identity = computeJobIdentity(item);
+    const dupIdx = acceptedIdentities.findIndex((existing) => areJobsDuplicates(identity, existing.identity, existing.source_urls).duplicate);
+    if (dupIdx >= 0) {
+      filteredDuplicates++;
+      const keptEntry = scored[dupIdx];
+      if (item.url && !keptEntry.source_urls.includes(item.url)) {
+        keptEntry.source_urls.push(item.url);
+        acceptedIdentities[dupIdx].source_urls.push(item.url);
+      }
+      continue;
+    }
 
     const hay = `${item.company || ''} ${item.url || ''} ${item.title}`.toLowerCase();
     if (blacklist.some(b => b && hay.includes(b))) {
@@ -1315,13 +1341,23 @@ export async function scanPublicFeeds(root, {
       filteredMinFit++;
       continue;
     }
+    const sourceUrls = item.url ? [item.url] : [];
+    acceptedIdentities.push({ identity, source_urls: [...sourceUrls] });
     scored.push({
+      source_name: sourceLabel,
+      feed_url: url || null,
+      source_label: sourceLabel,
+      external_id: item.external_id || null,
       title: item.title,
       url: item.url,
+      source_urls: sourceUrls,
       company: item.company,
+      location: item.location || null,
+      work_mode: item.work_mode || null,
       budget: item.budget_raw,
       posted_at: item.posted_at,
       fit_score: fit.score,
+      score_10: fit.score_10,
       confidence: fit.confidence,
       confidence_level: fit.confidence_level,
       recommendation: fit.recommendation,
@@ -1329,6 +1365,7 @@ export async function scanPublicFeeds(root, {
       matched_skills: fit.matched_skills,
       ...(fit.missing_required_skills.length ? { missing_required_skills: fit.missing_required_skills } : {}),
       ...(fit.missing_preferred_skills.length ? { missing_preferred_skills: fit.missing_preferred_skills } : {}),
+      ...(fit.mandatory_failures.length ? { mandatory_failures: fit.mandatory_failures } : {}),
       ...(fit.deal_breakers.length ? { deal_breakers: fit.deal_breakers } : {}),
       ...(fit.unknown_or_unverified.length ? { unknown_or_unverified: fit.unknown_or_unverified } : {}),
       match_explanation: fit.explanation,
@@ -1337,6 +1374,27 @@ export async function scanPublicFeeds(root, {
       ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
       snippet: item.snippet.slice(0, 160),
     });
+  }
+
+  let triageSync = null;
+  if (write && scored.length > 0) {
+    triageSync = upsertDiscoveredJobs(resolvedRoot, scored, {
+      home,
+      write: true,
+      candidateContext: candidateMatchCtx,
+    });
+    const byId = new Map(triageSync.items.map(j => [j.id, j]));
+    for (let i = 0; i < scored.length; i++) {
+      const tid = triageSync.touched_ids[i];
+      const rec = tid ? byId.get(tid) : null;
+      if (rec) {
+        scored[i].triage_id = rec.id;
+        scored[i].triage_state = rec.triage_state;
+        if (rec.user_decision) scored[i].user_decision = rec.user_decision;
+        scored[i].sources = rec.sources;
+        scored[i].source_urls = rec.source_urls;
+      }
+    }
   }
 
   scored.sort((a, b) =>
@@ -1358,6 +1416,15 @@ export async function scanPublicFeeds(root, {
     filtered_budget: filteredBudget,
     filtered_min_fit: filteredMinFit,
     returned_count: topItems.length,
+    ...(triageSync ? {
+      triage_sync: {
+        store_path: triageSync.store_path,
+        added: triageSync.added,
+        updated: triageSync.updated,
+        merged_duplicates: triageSync.merged_duplicates,
+        total_tracked: triageSync.total_tracked,
+      },
+    } : {}),
     items: topItems,
   };
 }
@@ -1523,8 +1590,8 @@ export async function scanAllConfiguredFeeds(root, {
 
   const sourceStatuses = [];
   const scored = [];
-  const seenCrossFeedUrls = new Set();
-  const seenCrossFeedFps = new Set();
+  const acceptedIdentities = [];
+  const mergedDuplicateSightings = [];
   let totalScanned = 0;
   let filteredDuplicates = 0;
   let filteredSeen = 0;
@@ -1552,12 +1619,51 @@ export async function scanAllConfiguredFeeds(root, {
 
     for (const item of outcome.items) {
       const uKey = canonicalUrlKey(item.url);
+      const normUrl = normalizeCanonicalPostingUrl(item.url);
       const fp = item.company ? `${item.company.toLowerCase()}::${item.title.toLowerCase()}` : null;
-      if (
-        (uKey && (urlKeys.has(uKey) || seenCrossFeedUrls.has(uKey))) ||
-        (fp && (fpKeys.has(fp) || seenCrossFeedFps.has(fp)))
-      ) {
+      if ((uKey && urlKeys.has(uKey)) || (normUrl && urlKeys.has(normUrl)) || (fp && fpKeys.has(fp))) {
         filteredDuplicates++;
+        continue;
+      }
+
+      const identity = computeJobIdentity(item);
+      const crossDupIdx = acceptedIdentities.findIndex(existing =>
+        areJobsDuplicates(identity, existing.identity, existing.source_urls).duplicate,
+      );
+      if (crossDupIdx >= 0) {
+        filteredDuplicates++;
+        const keptEntry = scored[crossDupIdx];
+        if (item.url && !keptEntry.source_urls.includes(item.url)) {
+          keptEntry.source_urls.push(item.url);
+          acceptedIdentities[crossDupIdx].source_urls.push(item.url);
+        }
+        keptEntry.duplicate_sources.push({
+          source_name: outcome.feed.name,
+          feed_url: outcome.feed.url || null,
+          source_label: outcome.sourceLabel,
+          url: item.url || null,
+          external_id: item.external_id || null,
+        });
+        // Preserve secondary feed sighting so unified triage store merges full provenance
+        mergedDuplicateSightings.push({
+          ...item,
+          source_name: outcome.feed.name,
+          feed_url: outcome.feed.url || null,
+          source_label: outcome.sourceLabel,
+          match_dimensions: keptEntry.match_dimensions,
+          match_explanation: keptEntry.match_explanation,
+          fit_score: keptEntry.fit_score,
+          score_10: keptEntry.score_10,
+          confidence: keptEntry.confidence,
+          confidence_level: keptEntry.confidence_level,
+          recommendation: keptEntry.recommendation,
+          has_mandatory_failure: keptEntry.has_mandatory_failure,
+          missing_required_skills: keptEntry.missing_required_skills || [],
+          missing_preferred_skills: keptEntry.missing_preferred_skills || [],
+          mandatory_failures: keptEntry.mandatory_failures || [],
+          deal_breakers: keptEntry.deal_breakers || [],
+          unknown_or_unverified: keptEntry.unknown_or_unverified || [],
+        });
         continue;
       }
 
@@ -1569,9 +1675,6 @@ export async function scanAllConfiguredFeeds(root, {
           continue;
         }
       }
-
-      if (uKey) seenCrossFeedUrls.add(uKey);
-      if (fp) seenCrossFeedFps.add(fp);
 
       const hay = `${item.company || ''} ${item.url || ''} ${item.title}`.toLowerCase();
       if (blacklist.some(b => b && hay.includes(b))) {
@@ -1589,14 +1692,24 @@ export async function scanAllConfiguredFeeds(root, {
         continue;
       }
       keptFromSource++;
+      const sourceUrls = item.url ? [item.url] : [];
+      acceptedIdentities.push({ identity, source_urls: [...sourceUrls] });
       scored.push({
         source_name: outcome.feed.name,
+        feed_url: outcome.feed.url || null,
+        source_label: outcome.sourceLabel,
+        external_id: item.external_id || null,
         title: item.title,
         url: item.url,
+        source_urls: sourceUrls,
+        duplicate_sources: [],
         company: item.company,
+        location: item.location || null,
+        work_mode: item.work_mode || null,
         budget: item.budget_raw,
         posted_at: item.posted_at,
         fit_score: fit.score,
+        score_10: fit.score_10,
         confidence: fit.confidence,
         confidence_level: fit.confidence_level,
         recommendation: fit.recommendation,
@@ -1604,6 +1717,7 @@ export async function scanAllConfiguredFeeds(root, {
         matched_skills: fit.matched_skills,
         ...(fit.missing_required_skills.length ? { missing_required_skills: fit.missing_required_skills } : {}),
         ...(fit.missing_preferred_skills.length ? { missing_preferred_skills: fit.missing_preferred_skills } : {}),
+        ...(fit.mandatory_failures.length ? { mandatory_failures: fit.mandatory_failures } : {}),
         ...(fit.deal_breakers.length ? { deal_breakers: fit.deal_breakers } : {}),
         ...(fit.unknown_or_unverified.length ? { unknown_or_unverified: fit.unknown_or_unverified } : {}),
         match_explanation: fit.explanation,
@@ -1625,13 +1739,40 @@ export async function scanAllConfiguredFeeds(root, {
     });
   }
 
+  let triageSync = null;
+  if (write && (scored.length > 0 || mergedDuplicateSightings.length > 0)) {
+    const nowIsoSync = new Date().toISOString();
+    triageSync = upsertDiscoveredJobs(resolvedRoot, [...scored, ...mergedDuplicateSightings], {
+      home,
+      nowIso: nowIsoSync,
+      write: true,
+      candidateContext: candidateMatchCtx,
+    });
+    const byId = new Map(triageSync.items.map(j => [j.id, j]));
+    for (let i = 0; i < scored.length; i++) {
+      const tid = triageSync.touched_ids[i];
+      const rec = tid ? byId.get(tid) : null;
+      if (rec) {
+        scored[i].triage_id = rec.id;
+        scored[i].triage_state = rec.triage_state;
+        if (rec.user_decision) scored[i].user_decision = rec.user_decision;
+        scored[i].sources = rec.sources;
+        scored[i].source_urls = rec.source_urls;
+      }
+    }
+  }
+
   scored.sort((a, b) =>
     (Number(Boolean(a.has_mandatory_failure)) - Number(Boolean(b.has_mandatory_failure)))
     || (b.fit_score - a.fit_score)
     || ((b.confidence || 0) - (a.confidence || 0))
     || String(a.title || '').localeCompare(String(b.title || '')),
   );
-  const topItems = scored.slice(0, topN).map((it, i) => ({ rank: i + 1, ...it }));
+  const topItems = scored.slice(0, topN).map((it, i) => {
+    const copy = { ...it };
+    delete copy.duplicate_sources;
+    return { rank: i + 1, ...copy };
+  });
 
   const digestPath = path.join(resolvedRoot, 'logs', 'radar', `${today}.md`);
   if (write) {
@@ -1724,6 +1865,15 @@ export async function scanAllConfiguredFeeds(root, {
     filtered_budget: filteredBudget,
     filtered_min_fit: filteredMinFit,
     returned_count: topItems.length,
+    ...(triageSync ? {
+      triage_sync: {
+        store_path: triageSync.store_path,
+        added: triageSync.added,
+        updated: triageSync.updated,
+        merged_duplicates: triageSync.merged_duplicates,
+        total_tracked: triageSync.total_tracked,
+      },
+    } : {}),
     source_statuses: sourceStatuses,
     items: topItems,
   };
@@ -2261,7 +2411,7 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         ],
       };
     }
-    const res = await scanPublicFeeds(root, { url, file, top, minBudget, minFit, home, cwd });
+    const res = await scanPublicFeeds(root, { url, file, top, minBudget, minFit, write, home, cwd });
     return {
       json,
       exitCode: 0,
