@@ -9,7 +9,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withChromeTestLock, launchIsolatedHeadlessChrome } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BIN_DIR = path.join(LOCAL_ROOT, 'bin');
+const CLI_PATH = [
+  process.env.JHO_CLI_PATH,
+  path.join(LOCAL_ROOT, 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.veycraft', 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.job-hunter-os', 'bin', 'cli.mjs'),
+].find(p => p && fs.existsSync(p));
+assert.ok(CLI_PATH, 'Could not locate bin/cli.mjs');
+const BIN_DIR = path.dirname(CLI_PATH);
+const PACKAGE_ROOT = path.resolve(BIN_DIR, '..');
 
 const {
   runResumeDataCli,
@@ -100,7 +108,7 @@ function makeIsolatedWorkspace() {
   fs.mkdirSync(path.join(ws, 'context'), { recursive: true });
   fs.mkdirSync(path.join(ws, 'logs'), { recursive: true });
   fs.mkdirSync(path.join(ws, 'config'), { recursive: true });
-  fs.copyFileSync(path.join(LOCAL_ROOT, 'config', 'guardrails.yaml'), path.join(ws, 'config', 'guardrails.yaml'));
+  fs.copyFileSync(path.join(PACKAGE_ROOT, 'config', 'guardrails.yaml'), path.join(ws, 'config', 'guardrails.yaml'));
   fs.writeFileSync(path.join(ws, 'logs', 'applications-log.json'), '[]\n', 'utf8');
   fs.writeFileSync(path.join(ws, 'logs', 'skipped-jobs.json'), '[]\n', 'utf8');
   return ws;

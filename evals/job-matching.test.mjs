@@ -7,7 +7,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI_PATH = path.join(LOCAL_ROOT, 'bin', 'cli.mjs');
+const CLI_PATH = [
+  process.env.JHO_CLI_PATH,
+  path.join(LOCAL_ROOT, 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.veycraft', 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.job-hunter-os', 'bin', 'cli.mjs'),
+].find(p => p && fs.existsSync(p));
+assert.ok(CLI_PATH, 'Could not locate bin/cli.mjs');
 const BIN_DIR = path.dirname(CLI_PATH);
 
 const {

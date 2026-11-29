@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { withChromeTestLock } from './chrome-test-lock.mjs';
+import { withChromeTestLock, launchIsolatedHeadlessChrome } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = [
@@ -2331,6 +2331,7 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
   const wsDir = makeTempDir('veycraft-real-chrome-');
   let mockServer = null;
   let cdpPort = null;
+  let ciHeadlessChrome = null;
   try {
     fs.mkdirSync(path.join(wsDir, 'config'), { recursive: true });
     fs.mkdirSync(path.join(wsDir, 'logs'), { recursive: true });
@@ -2406,7 +2407,18 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
     };
 
     // 1. Open mock form in REAL local Chrome with isolated workspace/.chrome-profile/
-    const openRes = await runCdpCli(wsDir, ['open', formUrl, '--port', String(cdpPort), '--json'], liveOpts);
+    // In headless CI or Linux without X11/Wayland display, pre-launch isolated headless Chrome on the same profile & port so every real CDP assertion runs cleanly.
+    const needsHeadlessPrelaunch = process.env.CI === 'true' || (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY);
+    if (needsHeadlessPrelaunch) {
+      ciHeadlessChrome = await launchIsolatedHeadlessChrome({
+        browserBin: chromeBin,
+        profileDir: path.join(wsDir, 'workspace', '.chrome-profile'),
+        port: cdpPort,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: wsDir,
+      });
+    }
+    const openRes = await runCdpCli(wsDir, ['open', formUrl, '--port', String(cdpPort), ...(needsHeadlessPrelaunch ? ['--no-launch'] : []), '--json'], liveOpts);
     assert.equal(openRes.exitCode, 0, JSON.stringify(openRes.data));
     const formTargetId = openRes.data.target_id;
     assert.ok(openRes.data.profile_dir.endsWith(path.join('workspace', '.chrome-profile')));
@@ -2542,7 +2554,9 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
     assert.equal(reuseRes.ok, false);
     assert.equal(reuseRes.blocked_by, 'approval_already_used');
   } finally {
-    if (cdpPort) {
+    if (ciHeadlessChrome) {
+      await ciHeadlessChrome.close().catch(() => {});
+    } else if (cdpPort) {
       await closeCdpBrowser({ root: wsDir, port: cdpPort, portExplicit: true, timeoutMs: 4000 }).catch(() => {});
     }
     if (mockServer) {

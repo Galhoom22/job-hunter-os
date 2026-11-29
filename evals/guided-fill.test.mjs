@@ -10,8 +10,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withChromeTestLock, launchIsolatedHeadlessChrome } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BIN_DIR = path.join(LOCAL_ROOT, 'bin');
-const CLI_PATH = path.join(BIN_DIR, 'cli.mjs');
+const CLI_PATH = [
+  process.env.JHO_CLI_PATH,
+  path.join(LOCAL_ROOT, 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.veycraft', 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.job-hunter-os', 'bin', 'cli.mjs'),
+].find(p => p && fs.existsSync(p));
+assert.ok(CLI_PATH, 'Could not locate bin/cli.mjs');
+const BIN_DIR = path.dirname(CLI_PATH);
+const PACKAGE_ROOT = path.resolve(BIN_DIR, '..');
 
 const {
   upsertDiscoveredJobs,
@@ -43,8 +50,8 @@ function makeTempWs(prefix = 'veycraft-p15-') {
   fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'config'), { recursive: true });
-  fs.copyFileSync(path.join(LOCAL_ROOT, 'config', 'guardrails.yaml'), path.join(dir, 'config', 'guardrails.yaml'));
-  fs.copyFileSync(path.join(LOCAL_ROOT, 'config', 'invariants.txt'), path.join(dir, 'config', 'invariants.txt'));
+  fs.copyFileSync(path.join(PACKAGE_ROOT, 'config', 'guardrails.yaml'), path.join(dir, 'config', 'guardrails.yaml'));
+  fs.copyFileSync(path.join(PACKAGE_ROOT, 'config', 'invariants.txt'), path.join(dir, 'config', 'invariants.txt'));
   return dir;
 }
 
@@ -640,7 +647,7 @@ test('5. Mission Control UI endpoints & CLI `veycraft assist --review-only` expo
     }),
   });
 
-  const handle = await startUiServer({ root: ws, source: LOCAL_ROOT, port: 0, openBrowser: false });
+  const handle = await startUiServer({ root: ws, source: PACKAGE_ROOT, port: 0, openBrowser: false });
   t.after(async () => {
     await handle.close();
     fs.rmSync(ws, { recursive: true, force: true });

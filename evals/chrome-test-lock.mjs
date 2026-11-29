@@ -172,6 +172,7 @@ export async function launchIsolatedHeadlessChrome({
     [
       '--headless=new',
       '--disable-gpu',
+      ...(process.platform === 'linux' && process.env.CI === 'true' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',

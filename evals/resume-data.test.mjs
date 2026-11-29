@@ -8,8 +8,15 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI_PATH = path.join(LOCAL_ROOT, 'bin', 'cli.mjs');
+const CLI_PATH = [
+  process.env.JHO_CLI_PATH,
+  path.join(LOCAL_ROOT, 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.veycraft', 'bin', 'cli.mjs'),
+  path.join(os.homedir(), '.job-hunter-os', 'bin', 'cli.mjs'),
+].find(p => p && fs.existsSync(p));
+assert.ok(CLI_PATH, 'Could not locate bin/cli.mjs');
 const BIN_DIR = path.dirname(CLI_PATH);
+const PACKAGE_ROOT = path.resolve(BIN_DIR, '..');
 
 const {
   PDF_LIMITS,
@@ -245,7 +252,7 @@ test('1. Local PDF extraction handles uncompressed, FlateDecode compressed, TJ k
     // 1c. `auditCvFile` now natively audits text-layer PDFs!
     const pdfPath = path.join(ws, 'nadia-cv.pdf');
     fs.writeFileSync(pdfPath, buildSyntheticPdf({ contentStreams: [contentStream], compress: true }));
-    const audit = auditCvFile(pdfPath, { root: ws, source: LOCAL_ROOT, home: os.homedir(), cwd: ws });
+    const audit = auditCvFile(pdfPath, { root: ws, source: PACKAGE_ROOT, home: os.homedir(), cwd: ws });
     assert.equal(audit.format, 'pdf');
     assert.ok(audit.word_count >= 50);
   } finally {
@@ -427,7 +434,7 @@ test('5. Structured extraction, schema validation parity, date consistency, and 
   assert.equal(fp.verified_facts.some(f => /Total non-overlapping/i.test(f.claim)), false, 'Computed totals must stay in inferred_info, not verified_facts');
 
   // Verify schema file parity: all required keys in schemas/resume-data.schema.json are present on rd
-  const schemaJson = JSON.parse(fs.readFileSync(path.join(LOCAL_ROOT, 'schemas', 'resume-data.schema.json'), 'utf8'));
+  const schemaJson = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'schemas', 'resume-data.schema.json'), 'utf8'));
   for (const reqKey of schemaJson.required) {
     assert.ok(Object.prototype.hasOwnProperty.call(rd, reqKey), `Missing schema required key: ${reqKey}`);
   }
