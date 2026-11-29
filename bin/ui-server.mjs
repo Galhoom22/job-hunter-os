@@ -33,11 +33,16 @@ import {
 } from './career-intelligence.mjs';
 import {
   listTriageJobs,
+  getTriageJob,
   setTriageDecision,
   startApplicationPreparation,
   inspectTriagePreparationPackage,
   reviewAndCorrectTriagePreparation,
 } from './job-triage.mjs';
+import {
+  readGuidedFillState,
+  saveGuidedFillFieldOverrides,
+} from './guided-fill.mjs';
 import { isObj } from './fs-safety.mjs';
 
 export const LOOPBACK_HOST = '127.0.0.1';
@@ -631,6 +636,38 @@ export async function startUiServer({
         return;
       }
 
+      if (pathname === '/api/triage/guided-fill') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
+          return;
+        }
+        const jobId = parsedUrl.searchParams.get('id') || '';
+        if (!jobId.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Query parameter "id" is required.');
+        }
+        let job;
+        try {
+          job = getTriageJob(workspaceRoot, jobId.trim(), { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Triage job not found.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          throw new HttpApiError(400, 'guided_fill_lookup_failed', msg);
+        }
+        const loaded = job.resume_folder
+          ? readGuidedFillState(workspaceRoot, job.resume_folder, { home })
+          : { exists: false, state: null };
+        sendJson(res, 200, {
+          ok: true,
+          exists: loaded.exists,
+          job,
+          review: loaded.state,
+          submission_authorized: false,
+          auto_submit: false,
+          privacy_safe: true,
+        }, { isHead });
+        return;
+      }
+
       if (pathname === '/api/applications') {
         if (method !== 'GET' && method !== 'HEAD') {
           sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
@@ -944,6 +981,34 @@ export async function startUiServer({
             throw new HttpApiError(409, 'triage_review_blocked', msg);
           }
           throw new HttpApiError(400, 'triage_review_failed', msg);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/triage/guided-fill/overrides') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'POST' } });
+          return;
+        }
+        const body = await readJsonBodyBounded(req);
+        if (typeof body.id !== 'string' || !body.id.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Field "id" must be a non-empty triage job id.');
+        }
+        if (!isObj(body.overrides)) {
+          throw new HttpApiError(400, 'invalid_overrides', 'Field "overrides" must be an object mapping field label/selector to value.');
+        }
+        let result;
+        try {
+          result = saveGuidedFillFieldOverrides(workspaceRoot, {
+            id: body.id.trim(),
+            overrides: body.overrides,
+          }, { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed saving guided fill overrides.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          if (msg.startsWith('preparation_not_started')) throw new HttpApiError(409, 'preparation_not_started', msg);
+          throw new HttpApiError(400, 'guided_fill_overrides_failed', msg);
         }
         sendJson(res, 200, result);
         return;

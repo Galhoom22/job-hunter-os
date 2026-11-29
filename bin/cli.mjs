@@ -74,6 +74,9 @@ import {
   runJobTriageCli,
 } from './job-triage.mjs';
 import {
+  runGuidedFillCli,
+} from './guided-fill.mjs';
+import {
   normalizePathForCompare,
   isSamePath,
   isObj,
@@ -136,6 +139,7 @@ let cdpArgs = [];
 let resumeArgs = [];
 let matchArgs = [];
 let triageArgs = [];
+let assistArgs = [];
 
 for (let i = 0; i < ARGV.length; i++) {
   if (positional[0] === 'career' && (positional[1] || '').toLowerCase() === 'sync') {
@@ -172,6 +176,10 @@ for (let i = 0; i < ARGV.length; i++) {
   }
   if (positional[0] === 'triage') {
     triageArgs = ARGV.slice(i);
+    break;
+  }
+  if (positional[0] === 'assist') {
+    assistArgs = ARGV.slice(i);
     break;
   }
   const a = ARGV[i];
@@ -2030,6 +2038,7 @@ Quick Start:
   veycraft resume <extract|validate> <file> [--write] [--json] Local PDF/DOCX/MD/TXT/HTML structured resume extraction & schema validation
   veycraft match <jd.txt|jd.md|job.json> [--json]  Deterministic structured candidate-to-job matching with provenance & deal-breakers
   veycraft triage <list|show|shortlist|reject|reset|prepare|package|review> [id] [--json] Unified discovery, triage & tailored CV prep workflow
+  veycraft assist <triage-job-id> [--port 9222] [--set "<label>=<val>"] [--review-only] [--json] Guided non-submitting browser form-fill & read-back review
 
 Core & Verification Commands:
   veycraft verify <dir|file> [--facts <json|md>]   Validate deliverables, ledgers, checkpoints, CV versions & plans
@@ -2191,6 +2200,18 @@ try {
   }
   else if (command === 'triage') {
     const res = runJobTriageCli(ROOT, triageArgs, { home: HOME });
+    if (res.json) {
+      console.log(JSON.stringify(res.data, null, 2));
+    } else {
+      for (const line of res.lines) {
+        if (res.exitCode !== 0) fail(line);
+        else info(line);
+      }
+    }
+    if (res.exitCode !== 0) process.exitCode = res.exitCode;
+  }
+  else if (command === 'assist') {
+    const res = await runGuidedFillCli(ROOT, assistArgs, { home: HOME });
     if (res.json) {
       console.log(JSON.stringify(res.data, null, 2));
     } else {

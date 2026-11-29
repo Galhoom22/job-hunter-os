@@ -1516,6 +1516,10 @@ function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
         selector: uniqueSel(el),
       };
       if (isCheck) item.checked = Boolean(el.checked);
+      if (type === 'file') {
+        item.accept = stripInvisible(el.getAttribute('accept') || '').slice(0, 120) || null;
+        item.files = Array.from(el.files || []).slice(0, 5).map(f => stripInvisible(f?.name || '').slice(0, 140)).filter(Boolean);
+      }
       if (tag === 'select') {
         item.options = Array.from(el.options || []).slice(0, 15).map(o => ({
           value: String(o.value || ''),

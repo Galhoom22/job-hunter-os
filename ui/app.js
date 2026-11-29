@@ -494,11 +494,15 @@ async function loadPreparationPackageIntoDrawer(jobId) {
   if (!mount) return;
   mount.replaceChildren(h('div', { className: 'card', text: 'Loading isolated preparation package...' }));
   try {
-    const data = await apiGet(`/api/triage/package?id=${encodeURIComponent(jobId)}`);
+    const [data, guidedData] = await Promise.all([
+      apiGet(`/api/triage/package?id=${encodeURIComponent(jobId)}`),
+      apiGet(`/api/triage/guided-fill?id=${encodeURIComponent(jobId)}`).catch(() => ({ ok: true, exists: false, review: null })),
+    ]);
     if (!data.exists || !data.package) {
       mount.replaceChildren(h('p', { className: 'muted-text', text: 'No tailored package generated yet. Shortlist the job and click Start Preparation.' }));
       return;
     }
+    const guidedReview = guidedData?.exists ? guidedData.review : null;
     const pkg = data.package;
     const man = pkg.manifest || {};
     const cr = pkg.change_report || {};
@@ -602,6 +606,74 @@ async function loadPreparationPackageIntoDrawer(jobId) {
             ),
           )
         : null,
+      guidedReview
+        ? h('div', { className: 'card' },
+            h('div', { className: 'card-header' },
+              h('h3', { className: 'card-title', text: 'Guided Pre-Submit Form Review (Stopped Before Submit)' }),
+              h('span', { className: statusPillClass(guidedReview.status === 'filled_pending_review' ? 'info' : 'warn'), text: guidedReview.status }),
+            ),
+            h('div', { className: 'banner banner-warn', text: 'STOPPED AT PRE-SUBMIT REVIEW: Neither CV review nor form-fill review authorizes final submission. Inspect in Chrome and approve submission explicitly per application.' }),
+            h('div', { className: 'list-stack' },
+              h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Application URL' }), guidedReview.active_url ? h('a', { className: 'btn btn-sm', href: guidedReview.active_url, text: 'Open Active Page' }) : h('span', { text: 'n/a' })),
+              h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Attached CV' }), h('span', { text: guidedReview.attached_cv ? `${guidedReview.attached_cv.filename} (${guidedReview.attached_cv.verified_in_dom ? 'DOM Verified' : 'Unverified'})` : 'None attached' })),
+            ),
+            (guidedReview.mismatches || []).length > 0
+              ? h('div', { className: 'banner banner-error' },
+                  h('strong', { text: `Read-Back Mismatches (${guidedReview.mismatches.length}): ` }),
+                  h('span', { text: guidedReview.mismatches.map((m) => `${m.label}: intended "${m.intended_value}" vs live "${m.read_back_value}"`).join(' · ') }),
+                )
+              : null,
+            (guidedReview.warnings || []).length > 0
+              ? h('div', { className: 'banner banner-warn' },
+                  h('strong', { text: 'Warnings: ' }),
+                  h('span', { text: guidedReview.warnings.join(' · ') }),
+                )
+              : null,
+            (guidedReview.manual_actions_required || []).length > 0
+              ? h('div', { className: 'banner banner-warn' },
+                  h('strong', { text: 'Manual Actions Required: ' }),
+                  h('span', { text: guidedReview.manual_actions_required.join(' · ') }),
+                )
+              : null,
+            (guidedReview.populated_fields || []).length > 0
+              ? h('div', { className: 'table-wrap' },
+                  h('table', { className: 'data-table' },
+                    h('thead', null, h('tr', null,
+                      h('th', { text: 'Field' }),
+                      h('th', { text: 'Read-Back Value' }),
+                      h('th', { text: 'Source / Verification' }),
+                      h('th', { text: 'Status' }),
+                    )),
+                    h('tbody', null, guidedReview.populated_fields.map((pf) =>
+                      h('tr', null,
+                        h('td', { text: pf.label }),
+                        h('td', { text: String(pf.read_back_value ?? '') }),
+                        h('td', { text: `${pf.source} (${pf.verification})` }),
+                        h('td', null, h('span', { className: statusPillClass(pf.read_back_status === 'matched' ? 'ok' : 'warn'), text: pf.read_back_status })),
+                      ),
+                    )),
+                  ),
+                )
+              : null,
+            (guidedReview.unanswered_questions || []).length > 0
+              ? h('div', { className: 'list-stack' },
+                  h('div', { className: 'field-label', text: `Unanswered Questions (${guidedReview.unanswered_questions.length}) — Left Blank for User Input` }),
+                  guidedReview.unanswered_questions.map((uq) =>
+                    h('div', { className: 'list-row' },
+                      h('span', { text: `${uq.label}${uq.required ? ' *' : ''}` }),
+                      h('span', { className: 'muted-text', text: uq.reason }),
+                    ),
+                  ),
+                )
+              : null,
+          )
+        : h('div', { className: 'card' },
+            h('h3', { className: 'card-title', text: 'Guided Browser Form-Fill (Optional Assist)' }),
+            h('p', { className: 'muted-text', text: 'Once the tailored CV is marked reviewed and the job page is open in Chrome CDP, run the assist command below to fill verified fields and stop at the read-back review screen.' }),
+            h('div', { className: 'filter-bar' },
+              h('button', { className: 'btn btn-sm', type: 'button', text: 'Copy: veycraft assist', onClick: () => copyText(`veycraft assist ${jobId}`, 'Copied veycraft assist command') }),
+            ),
+          ),
     );
   } catch (err) {
     mount.replaceChildren(h('div', { className: 'banner banner-error', text: `Failed loading preparation package: ${err.message}` }));
