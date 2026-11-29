@@ -758,7 +758,7 @@ test('11. cdp login preserves existing Chrome tabs by default, requires explicit
         sock.receive({ id: req.id, result: {} });
         return;
       }
-      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds') {
+      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds' || req.method === 'Fetch.enable' || req.method === 'Fetch.disable') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -858,7 +858,7 @@ test('11. cdp login preserves existing Chrome tabs by default, requires explicit
         sock.receive({ id: req.id, result: {} });
         return;
       }
-      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds') {
+      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds' || req.method === 'Fetch.enable' || req.method === 'Fetch.disable') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
