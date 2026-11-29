@@ -18,6 +18,10 @@ import {
   verifySyncStateIntegrity,
 } from './notion-sync.mjs';
 import {
+  extractPdfText,
+  PDF_LIMITS,
+} from './resume-data.mjs';
+import {
   compileCandidateBrief,
 } from './fast-ops.mjs';
 import {
@@ -1524,9 +1528,13 @@ export function readCvInputText(resolved) {
     const rawBuf = readFileBoundedSync(resolved, DOCX_LIMITS.MAX_INPUT_BYTES, '.docx file');
     return { text: extractDocxText(rawBuf), format: 'docx' };
   }
-  const rawBuf = fs.readFileSync(resolved);
-  if (rawBuf.subarray(0, 5).toString('utf8') === '%PDF-' || ext === '.pdf') {
-    throw new Error('Binary/PDF file detected. Read natively if your AI IDE supports PDFs, open via Playwright MCP file:///..., or paste/export as .md/.txt/.docx for instant CLI audit.');
+  const rawBuf = readFileBoundedSync(resolved, PDF_LIMITS.MAX_INPUT_BYTES, 'CV file');
+  if (rawBuf.subarray(0, Math.min(1024, rawBuf.length)).toString('latin1').includes('%PDF-') || ext === '.pdf') {
+    const pdf = extractPdfText(rawBuf);
+    if (pdf.is_scanned) {
+      throw new Error(`Scanned/image-only PDF detected (${pdf.pages} page(s), ${pdf.image_count} image(s)). ${pdf.guidance}`);
+    }
+    return { text: pdf.text, format: 'pdf' };
   }
   if (ext === '.doc' && rawBuf.length >= 4 && rawBuf[0] === 0xd0 && rawBuf[1] === 0xcf && rawBuf[2] === 0x11 && rawBuf[3] === 0xe0) {
     throw new Error('Legacy binary .doc (OLE2) detected. Save as .docx/.txt/.md or paste your CV text in chat.');

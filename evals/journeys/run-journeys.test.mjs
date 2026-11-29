@@ -178,12 +178,12 @@ test('3. CV Import & Format Honesty: reads MD, TXT, HTML, Word-compatible .doc, 
     const docxAudit = runCli(['audit', docxPath], tmp);
     assert.equal(docxAudit.status, 0, `Real .docx audit failed: ${docxAudit.stderr}`);
 
-    // Scanned / binary PDF must fail cleanly with clear paste/text guidance (never claim readable)
+    // Corrupted / scanned binary PDF must fail cleanly with clear OCR/corrupted guidance (never claim readable)
     const pdfPath = path.join(tmp, 'scanned.pdf');
     fs.writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n%binary-image-stream\n\x00\x01\x02', 'latin1'));
     const pdfAudit = runCli(['audit', pdfPath], tmp);
     assert.notEqual(pdfAudit.status, 0);
-    assert.match(pdfAudit.stderr, /Binary\/PDF file detected/i);
+    assert.match(pdfAudit.stderr, /Corrupted PDF|Scanned\/image-only PDF|Binary\/PDF/i);
 
     // Fake .docx (HTML renamed to .docx) MUST be rejected by both audit and verify
     const fakeDocxPath = path.join(tmp, 'fake.docx');

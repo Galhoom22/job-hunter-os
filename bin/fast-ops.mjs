@@ -20,6 +20,11 @@ import {
   stripMarkupTags,
 } from './fs-safety.mjs';
 import { PAYLOAD_NAMES, getBrowserPayload } from './browser-payloads.mjs';
+import {
+  extractCvDocument,
+  extractStructuredResumeData,
+  summarizeResumeForBrief,
+} from './resume-data.mjs';
 
 const TEMPLATE_PLACEHOLDER_RE = /\{\{[^{}\r\n]+\}\}|\[\s*(?:YOUR|INSERT|REPLACE|TODO)[^\]\r\n]*\]/i;
 const STARTER_SCAFFOLD_RE = /\b(?:Jane Doe|John Doe|YOUR_NAME|YOUR_EMAIL|your-handle|your-site|replace-with-database-id|Acme Fintech|Nile Commerce)\b|(?:reda@example\.com|spam-recruiting\.example|current-employer\.example)/i;
@@ -120,6 +125,7 @@ const BRIEF_SOURCES = [
   'context/preferences.yaml',
   'context/form-answers.yaml',
   'context/resume-facts.json',
+  'context/resume-data.json',
   'context/github-projects.md',
 ];
 
@@ -395,11 +401,31 @@ function extractVerifiedLinks(profileText, cvText) {
 function trimBriefToBudget(brief, maxBytes = BRIEF_MAX_BYTES) {
   const copy = JSON.parse(JSON.stringify(brief));
   const sizeOf = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
+  // Preserve structured candidate_profile core fields (experience_years, seniority, provenance) while trimming verbose arrays if needed
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.education?.length > 1) {
+    copy.candidate_profile.education = copy.candidate_profile.education.slice(0, 1);
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.recent_roles?.length > 2) {
+    copy.candidate_profile.recent_roles = copy.candidate_profile.recent_roles.slice(0, 2);
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.skills_with_years) {
+    const entries = Object.entries(copy.candidate_profile.skills_with_years).slice(0, 6);
+    copy.candidate_profile.skills_with_years = Object.fromEntries(entries);
+  }
   while (sizeOf(copy) > maxBytes && copy.top_proofs.length > 1) {
     copy.top_proofs.pop();
   }
   while (sizeOf(copy) > maxBytes && copy.core_stack.length > 6) {
     copy.core_stack.pop();
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.education) {
+    delete copy.candidate_profile.education;
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.recent_roles?.length > 1) {
+    copy.candidate_profile.recent_roles = copy.candidate_profile.recent_roles.slice(0, 1);
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.skills_with_years) {
+    delete copy.candidate_profile.skills_with_years;
   }
   if (sizeOf(copy) > maxBytes) {
     copy.top_proofs = copy.top_proofs.map(p => p.slice(0, 72));
@@ -410,6 +436,9 @@ function trimBriefToBudget(brief, maxBytes = BRIEF_MAX_BYTES) {
   }
   if (sizeOf(copy) > maxBytes && copy.forbidden_unverified_claims?.length > 4) {
     copy.forbidden_unverified_claims = copy.forbidden_unverified_claims.slice(0, 4);
+  }
+  if (sizeOf(copy) > maxBytes && copy.candidate_profile?.recent_roles) {
+    delete copy.candidate_profile.recent_roles;
   }
   return copy;
 }
@@ -505,6 +534,13 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
   if (loaded['context/resume-facts.json']) {
     try { factsObj = JSON.parse(loaded['context/resume-facts.json']); } catch { factsObj = null; }
   }
+  let resumeDataObj = null;
+  if (loaded['context/resume-data.json']) {
+    try {
+      const parsedRd = JSON.parse(loaded['context/resume-data.json']);
+      if (isObj(parsedRd)) resumeDataObj = parsedRd;
+    } catch { resumeDataObj = null; }
+  }
 
   const prefText = loaded['context/preferences.yaml'] || '';
   const formText = loaded['context/form-answers.yaml'] || '';
@@ -513,12 +549,22 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
     ? factsObj.forbidden_skills.filter(s => typeof s === 'string').slice(0, 8)
     : [];
 
+  const mergedSkillsFacts = isObj(resumeDataObj?.skills_with_years)
+    ? { ...(factsObj || {}), skills_years: { ...(factsObj?.skills_years || {}), ...resumeDataObj.skills_with_years } }
+    : factsObj;
+  const candidateProfileSummary = resumeDataObj ? summarizeResumeForBrief(resumeDataObj) : null;
+  const extractedHeadline = extractHeadline(loaded['context/profile.md'], loaded['context/cv.md']);
+  const finalHeadline = (extractedHeadline === 'Verified Candidate Profile' && typeof resumeDataObj?.headline === 'string' && resumeDataObj.headline.trim())
+    ? resumeDataObj.headline.trim().slice(0, 100)
+    : extractedHeadline;
+
   const rawBrief = {
     schema_version: BRIEF_SCHEMA_VERSION,
     generated_at: new Date().toISOString(),
-    headline: extractHeadline(loaded['context/profile.md'], loaded['context/cv.md']),
-    core_stack: extractSkills(factsObj, loaded['context/cv.md'], prefText),
+    headline: finalHeadline,
+    core_stack: extractSkills(mergedSkillsFacts, loaded['context/cv.md'], prefText),
     top_proofs: extractTopProofs(loaded['context/cv.md'], loaded['context/github-projects.md']),
+    ...(candidateProfileSummary ? { candidate_profile: candidateProfileSummary } : {}),
     rate_floor: {
       currency: prefs.currency,
       ...(prefs.min_budget !== null ? { min_budget: prefs.min_budget } : {}),
@@ -1720,7 +1766,7 @@ export async function runOnboardingWizard(root, {
       '3/6 Minimum project budget / monthly floor in USD (optional, e.g., 400): ',
       '4/6 Work mode (remote / hybrid / onsite) [remote]: ',
       '5/6 GitHub handle or URL (optional): ',
-      '6/6 Path to existing CV (.md/.txt/.html inside workspace, optional): ',
+      '6/6 Path to existing CV (.pdf/.docx/.md/.txt/.html inside workspace, optional): ',
     ], { input, output });
     if (!effRole && aRole) effRole = aRole;
     if (!effStack && aStack) effStack = aStack;
@@ -1729,18 +1775,6 @@ export async function runOnboardingWizard(root, {
     if (!effGithub && aGithub) effGithub = aGithub;
     if (!effCv && aCv) effCv = aCv;
   }
-
-  const finalRole = String(effRole || '').trim() || 'Software Engineer';
-  const finalSkills = String(effStack || '')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean)
-    .slice(0, 15);
-  const finalWorkMode = /^(remote|hybrid|onsite)$/i.test(String(effWorkMode || '').trim())
-    ? String(effWorkMode).trim().toLowerCase()
-    : 'remote';
-  const finalGithubUrl = normalizeGithubUrl(effGithub);
-  const finalPortfolioUrl = portfolio && /^https:\/\//i.test(String(portfolio).trim()) ? String(portfolio).trim() : null;
 
   const writtenFiles = [];
   const skippedExisting = [];
@@ -1757,22 +1791,66 @@ export async function runOnboardingWizard(root, {
     }
   };
 
-  // 1. context/cv.md (from --cv if provided, else grounded starter summary)
-  const cvDest = path.join(resolvedRoot, 'context', 'cv.md');
+  // 1. Ingest --cv (.pdf/.docx/.md/.txt/.html) locally first so verified CV metadata informs defaults without inventing facts
+  let extractedCvDoc = null;
+  let structuredCv = null;
+  let cvIngestionSummary = null;
   if (effCv) {
     const srcAbs = path.isAbsolute(effCv) ? path.resolve(effCv) : path.resolve(baseDir, effCv);
-    if (!isWithinDir(srcAbs, resolvedRoot)) {
-      throw new Error(`Refusing CV source outside workspace boundary: ${effCv}`);
+    extractedCvDoc = extractCvDocument(srcAbs, { root: resolvedRoot, home });
+    if (extractedCvDoc.is_scanned) {
+      throw new Error(`Scanned/image-only PDF detected (${extractedCvDoc.pages} page(s), ${extractedCvDoc.image_count} image(s)). ${extractedCvDoc.guidance}`);
     }
-    refuseSymlink(srcAbs, resolvedRoot, home);
-    if (!fs.existsSync(srcAbs)) throw new Error(`CV file not found: ${srcAbs}`);
-    const rawCv = readFileBoundedSync(srcAbs, 512 * 1024, 'CV source').toString('utf8');
-    const cleanCv = /\.html?$/i.test(srcAbs) ? decodeXmlHtmlEntities(stripMarkupTags(rawCv, '\n')) : rawCv;
+    const relSource = path.relative(resolvedRoot, srcAbs).replace(/\\/g, '/');
+    structuredCv = extractStructuredResumeData(extractedCvDoc.text, { source: relSource });
+    cvIngestionSummary = {
+      format: extractedCvDoc.format,
+      source: relSource,
+      extraction_quality: extractedCvDoc.extraction_quality,
+      is_scanned: false,
+      owner_verified: false,
+      schema_valid: structuredCv.schema_valid,
+      roles_count: structuredCv.experience_summary.roles_count,
+      education_count: structuredCv.experience_summary.education_count,
+      skills_count: Object.keys(structuredCv.resume_data.skills_with_years).length,
+      experience_years: structuredCv.experience_summary.total_years,
+      seniority: structuredCv.experience_summary.seniority,
+      missing_info_count: structuredCv.resume_data.fact_provenance.missing_info.length,
+    };
+  }
+
+  const cvDerivedRole = structuredCv?.resume_data?.headline || '';
+  const cvDerivedSkills = Array.isArray(structuredCv?.resume_data?.skills_order) ? structuredCv.resume_data.skills_order : [];
+  const cvDerivedGithub = structuredCv?.resume_data?.github_url || '';
+  const cvDerivedPortfolio = structuredCv?.resume_data?.portfolio_url || '';
+
+  const finalRole = String(effRole || cvDerivedRole || '').trim() || 'Software Engineer';
+  const finalSkills = (effStack
+    ? String(effStack).split(',').map(s => s.trim()).filter(Boolean)
+    : cvDerivedSkills
+  ).slice(0, 15);
+  const finalWorkMode = /^(remote|hybrid|onsite)$/i.test(String(effWorkMode || '').trim())
+    ? String(effWorkMode).trim().toLowerCase()
+    : 'remote';
+  const finalGithubUrl = normalizeGithubUrl(effGithub || cvDerivedGithub);
+  const finalPortfolioUrl = (portfolio && /^https:\/\//i.test(String(portfolio).trim()) ? String(portfolio).trim() : null)
+    || (cvDerivedPortfolio && /^https:\/\//i.test(cvDerivedPortfolio) ? cvDerivedPortfolio : null);
+
+  // 1a. context/cv.md (from extracted CV if provided, else grounded starter summary)
+  const cvDest = path.join(resolvedRoot, 'context', 'cv.md');
+  if (extractedCvDoc) {
     if (canWriteContextFile(cvDest)) {
-      writeAtomic(cvDest, cleanCv, { boundary: resolvedRoot, home });
+      writeAtomic(cvDest, extractedCvDoc.text, { boundary: resolvedRoot, home });
       writtenFiles.push('context/cv.md');
     } else {
       skippedExisting.push('context/cv.md');
+    }
+    const resumeDataDest = path.join(resolvedRoot, 'context', 'resume-data.json');
+    if (structuredCv && canWriteContextFile(resumeDataDest)) {
+      writeAtomic(resumeDataDest, JSON.stringify(structuredCv.resume_data, null, 2) + '\n', { boundary: resolvedRoot, home });
+      writtenFiles.push('context/resume-data.json');
+    } else if (structuredCv) {
+      skippedExisting.push('context/resume-data.json');
     }
   } else if (canWriteContextFile(cvDest)) {
     const starterCv = [
@@ -1886,6 +1964,7 @@ export async function runOnboardingWizard(root, {
     onboarded: true,
     written_files: writtenFiles,
     skipped_existing: skippedExisting,
+    ...(cvIngestionSummary ? { cv_ingestion: cvIngestionSummary } : {}),
     brief: {
       ready: briefRes.brief_ready,
       bytes: briefRes.bytes || 0,
