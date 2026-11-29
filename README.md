@@ -220,7 +220,13 @@ Veycraft separates **deterministic CLI enforcement** from **agent workflow guard
 - **SSRF DNS-pinning (SEC-01) &amp; hardened parsers (SEC-03/SEC-04):** Every `feed-scan` fetch and redirect hop validates resolved IPs against private/loopback/link-local/CGNAT ranges with bounded `maxBytes` caps; ZIP/DOCX parsing and workspace paths fail closed.
 - **Prompt-injection &amp; honeypot defense:** External JDs and freelance listings are stripped of BiDi/invisible Unicode and quarantined as `UNTRUSTED_EXTERNAL_DATA`; hidden honeypot inputs are segregated and left strictly blank.
 - **Strict Git &amp; tarball privacy isolation:** `context/*` (except `*.example`), `logs/`, `logs/radar/`, `tracker/`, `*.pdf`, `browser-profile/`, `workspace/.chrome-profile/`, and `.env` are gitignored, blocked by `.git/hooks/pre-commit`, and excluded from npm tarballs (`npm run pack:check`).
-- **Unconditional human `APPROVE` gates:** `dry_run: true` by default; `batch-fill` never invokes `.submit()` or clicks Submit/Publish; autopilot automatic submission is disabled and out of scope; every live submission, profile save, bid, or deploy requires fresh explicit one-time human approval (`veycraft cdp approve-submit` or manual final browser click).
+- **Unconditional human `APPROVE` gates (Zero Autopilot):** `dry_run: true` by default; Autopilot automatic submission is permanently removed; `assist` and `batch-fill` never invoke `.submit()` or click Submit/Publish; every live submission requires fresh, one-time, application-bound human approval (`veycraft cdp approve-submit` -> `cdp click --approval-token <token>` bound to live form SHA-256, or manual final click in Chrome).
+
+### Known Limitations
+- **Cross-origin / email-only receipts:** Post-submit receipt verification inspects the live rendered page via CDP; confirmations rendered exclusively inside cross-origin iframes or sent solely via email without an on-page confirmation conservatively classify as `submitted_unconfirmed` or `submission_uncertain` until confirmed by the user.
+- **Strictly local follow-ups:** `veycraft followup` and Mission Control track local status and notes only — there is no background notification daemon and zero automatic email/message sending.
+- **Enterprise account portals (`Workday` / `Taleo`):** Intentionally capped at `max_per_platform: 0` (`manual_handoff`) in `config/guardrails.yaml` to avoid brittle account-creation flows and protect candidate accounts.
+- **Scanned PDFs:** Image-only PDF resumes are detected and blocked from silent empty ingestion; convert via local OCR or provide a text-based PDF, DOCX, or Markdown CV.
 
 ![Veycraft Reproducible Proof Card](assets/proof-card.svg)
 

@@ -138,10 +138,15 @@ flowchart LR
 
 ## 3 مسارات عمل واقعية للمطورين
 
-### 1. البحث عن الوظائف وتفصيل الـ CV لـ ATS بصدق
-- **الأوامر:** `npx veycraft feed-scan --all` · `/quick-tailor` · `/tailor-cv` · `/apply-url <url>` · `/daily-run`
-- يمسح الخلاصات محليًا بتقييم `Fit Score (0–100)`، ويُنتج سيرة ذاتية أحادية العمود (`HTML` + `TXT` + `.doc` متوافق مع Word بدون تزوير `.docx`) مع **خريطة أدلة** ومقارنة كلمات ATS وعزل المهارات الناقصة في **`True Gaps`**، ثم يتوقف عند جدول قراءة DOM الحي بانتظار موافقة بشرية صريحة `APPROVE`.
-- **حدود نطاق منصات ATS بوضوح:** المنصات المدعومة ونماذج ATS العامة (`LinkedIn`، `Greenhouse`، `Lever`، `Ashby`، `SmartRecruiters`، `Wellfound`، `Wuzzuf` وغيرها) تدعم التعبئة الآلية حتى بوابة `APPROVE`. أما بوابات الحسابات المنفصلة المعقدة (`Workday` و`Taleo`) فمضبوطة عمدًا على `max_per_platform: 0` في [`config/guardrails.yaml`](config/guardrails.yaml) لحماية الحسابات، وتُسلَّم عبر بطاقة تقديم يدوي جاهزة في 30 ثانية (ملف PDF الموثّق + الإجابات المحسوبة مسبقًا).
+### 1. البحث عن الوظائف، تفصيل السيرة الذاتية، التعبئة الإرشادية، وتتبع الإيصالات
+- **الأوامر:** `veycraft resume extract` · `veycraft match` · `veycraft feed-scan --all` · `veycraft triage` · `veycraft assist` · `veycraft cdp approve-submit` · `veycraft receipt` · `veycraft followup` *(بالإضافة لمسارات المحادثة `/quick-tailor` و`/tailor-cv` و`/apply-url <url>` و`/daily-run`)*
+- **المسار المحلي المتكامل (بدون Autopilot):**
+  1. **استخراج السيرة الذاتية محليًا:** أمر `veycraft resume extract <cv.pdf|docx|md|txt|html> --write` يحلّل سيرتك الذاتية محليًا إلى `context/resume-data.json` (بـ `owner_verified: false` حتى تؤكد الحقائق بنفسك) وملخص `context/brief.json` الخالي من PII (`< 400` توكن)، مع كشف ملفات PDF الممسوحة ضوئيًا دون تعديل ملفك الأصلي.
+  2. **المطابقة المنظّمة والفرز الدائم:** أوامر `veycraft match` و`veycraft feed-scan --all` و`veycraft triage` (`list`، `shortlist`، `reject`، `reset`) تقيّم الوظائف حتميًا (مع فصل المهارات المطلوبة عن المفضلة ومنع التطابق الجزئي الخاطئ مثل `Go` داخل `Google`) وتدمج التكرارات عبر المصادر.
+  3. **تخصيص السيرة الذاتية والمراجعة الصريحة:** أمر `veycraft triage prepare <id> [--pdf]` يُنشئ حزمة مخصصة للوظيفة (`resume.md` و`resume.html` و`resume.pdf` الاختياري وتقرير التغييرات وقائمة النواقص) ويتطلب مراجعة صريحة (`veycraft triage review <id> --mark-reviewed`) قبل أي تعبئة للمتصفح.
+  4. **التعبئة الإرشادية والمراجعة قبل الإرسال:** أمر `veycraft assist <id>` يتحقق من هوية الصفحة والوظيفة، ويملأ الحقول المدعومة من الحقائق المؤكدة فقط، ويرفق ملف الـ CV المخصص المراجع، ويترك الأسئلة المجهولة وحقول كلمات المرور والـ honeypot فارغة تمامًا، ويجري قراءة حية لـ DOM (Live Read-Back)، **ويتوقف دائمًا قبل الإرسال النهائي**.
+  5. **الموافقة البشرية الصريحة لكل طلب وتوثيق الإيصالات:** وضع Autopilot ملغى تمامًا وخارج النطاق. الإرسال النهائي يتطلب دائمًا موافقة بشرية جديدة لمرة واحدة مرتبطة بهذا الطلب وبصمة النموذج الحية (`veycraft cdp approve-submit` ← `veycraft cdp click <sel> --approval-token <token>`، أو النقر اليدوي في Chrome). بعدها يلتقط `veycraft receipt capture <id> --user-submitted` دليل التأكيد (`submitted_confirmed` أو `submitted_unconfirmed` أو `submission_failed` أو `submission_uncertain`) ويزامن السجل والفرز والواجهة المحلية، بينما يتابع `veycraft followup` خطط المتابعة محليًا دون اختلاق تواريخ أو إرسال رسائل تلقائية.
+- **حدود منصات ATS:** المنصات المدعومة ونماذج ATS العامة (`LinkedIn`، `Greenhouse`، `Lever`، `Ashby`، `SmartRecruiters`، `Wellfound`، `Wuzzuf` وغيرها) تدعم التعبئة غير المُرسِلة حتى المراجعة والموافقة البشرية. أما بوابات الحسابات المعقدة (`Workday` و`Taleo`) فمضبوطة عمدًا على `max_per_platform: 0` في [`config/guardrails.yaml`](config/guardrails.yaml) لحماية الحسابات مع تسليم يدوي جاهز.
 
 ### 2. العمل الحر العالمي عبر المتصفح الحقيقي
 - **الأوامر:** `/freelance-service` ([المهارة 55](skills/55-freelance-profile-and-service-publisher.md)) · `/freelance-bid` ([المهارة 56](skills/56-freelance-offer-radar-and-batch-bidder.md))
@@ -163,14 +168,20 @@ flowchart LR
 |---|---|
 | `veycraft init [--global] [--ide <auto\|all\|name>]` | تهيئة مساحة العمل (`~/.veycraft` أو محليًا) وربط مهارات المحررات المكتشفة وMCP بأمان |
 | `veycraft onboard [--non-interactive \| --stdin]` | معالج إعداد في 60 ثانية ينشئ ملفات `context/` وملخص `context/brief.json` (`< 400` توكن) |
+| `veycraft resume <extract\|validate> <file> [--write] [--json]` | استخراج السيرة الذاتية محليًا (PDF/DOCX/MD/TXT/HTML) إلى `resume-data.json` والتحقق من المخطط |
+| `veycraft match <jd.txt\|jd.md\|job.json> [--json]` | مطابقة حتمية بين المرشّح والوظيفة (المهارات المطلوبة/المفضلة، الفجوات، الشروط الصارمة) |
+| `veycraft feed-scan --all [--json]` | مسح خلاصات RSS/Atom/JSON (`حد أقصى 4` متزامنة، محمي من SSRF) ← `logs/radar/YYYY-MM-DD.md` وسجل الفرز |
+| `veycraft triage <list\|show\|shortlist\|reject\|reset\|prepare\|package\|review>` | توحيد الفرز ومنع التكرار وحفظ قراراتك وتوليد ومراجعة حزمة الـ CV المخصصة لكل وظيفة |
+| `veycraft assist <triage-id> [--port 9222] [--set "<k>=<v>"] [--review-only]` | تعبئة إرشادية غير مُرسِلة للمتصفح من الحقائق المؤكدة + قراءة حية لـ DOM ومراجعة قبل الإرسال |
+| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload\|approve-submit>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` مع بوابة موافقة بشرية إلزامية (`approve-submit`) |
+| `veycraft receipt <capture\|status\|recover> <id> [--user-submitted] [--json]` | التقاط إيصال التقديم للقراءة فقط، تصنيف النتيجة الصارم، مزامنة السجل والفرز، والاستعادة بعد التوقف |
+| `veycraft followup <list\|update> [id] [--status <st>] [--date YYYY-MM-DD]` | تتبع المتابعات محليًا (حسب قاعدة `follow_up_days` أو تاريخ محدد؛ بدون اختلاق تواريخ أو إرسال تلقائي) |
 | `veycraft brief [--refresh] [--ensure-baseline-pdf] [--json]` | بناء/قراءة ملخص المرشّح (`mtimeMs + sha256`)، كاش PDF الأساسي، وحدود تخصيص السيرة الذاتية |
-| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` (`fill-many` في نداء واحد، `wait`، كشف `iframes`، وحماية برمجية لزر `Submit`) |
-| `veycraft feed-scan --all [--json]` | مسح خلاصات RSS/Atom/JSON (`حد أقصى 4` متزامنة، محمي من SSRF) ← `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | توليد سكربتات استخراج DOM أو تعبئة نماذج موحدة آمنة بلا أي إرسال تلقائي |
-| `veycraft ui [--port <n>] [--no-open]` | تشغيل الواجهة المحلية للقراءة فقط على `127.0.0.1` (الجاهزية، Kanban، التحليلات، الاستوديو، 56 مهارة) |
+| `veycraft ui [--port <n>] [--no-open]` | تشغيل لوحة التحكم المحلية على `127.0.0.1` (الملخص، الفرز، مراجعة ما قبل الإرسال، الإيصالات، المتابعات، 56 مهارة) |
 | `veycraft mcp [--global]` | تشغيل خادم MCP أصيل عبر `stdio` (`8` أدوات قراءة فقط بلا شبكة + موارد `veycraft://`) |
-| `veycraft doctor [--global] [--strict] [--json]` | فحص Node والأصل والـ 56 مهارة والبوابات الـ 5 وخطاف الخصوصية وإعدادات MCP |
-| `veycraft eval [--baseline \| --journeys]` | تشغيل اختبارات التقييم الحتمية (`20/20`) ومصفوفة الرحلات (`133/133`) |
+| `veycraft doctor [--global] [--strict] [--json]` | فحص Node والأصل والـ 56 مهارة والبوابات الـ 5 وخطاف الخصوصية وإعدادات MCP (للقراءة فقط افتراضيًا؛ `--fix` للتصحيح) |
+| `veycraft eval [--baseline \| --journeys]` | تشغيل اختبارات التقييم الحتمية (`20/20`) ومصفوفة رحلات العمل |
 | `veycraft route` / `audit` / `verify` / `pre-submit` | توجيه الطلبات الطبيعية، تدقيق الـ CV محليًا، التحقق من المخرجات، وفرض الحدود ومنع الكليشيهات |
 
 <details>
@@ -238,7 +249,13 @@ veycraft init --global --ide antigravity # ~/.gemini/antigravity/global_workflow
 - **حماية SSRF مع تثبيت DNS (`SEC-01`) ومحلات محصّنة (`SEC-03`/`SEC-04`):** كل طلب وإعادة توجيه في `feed-scan` يفحص عناوين IP المحلولة ضد الشبكات الداخلية مع حد أقصى للحجم، مع حماية صارمة لـ ZIP/DOCX ومسارات العمل.
 - **الدفاع ضد حقن الأوامر وحقول الفخ (Honeypot):** تنقية أوصاف الوظائف وعروض الفريلانس من محارف BiDi/Unicode الخفية ومعاملتها كـ `UNTRUSTED_EXTERNAL_DATA` مع عزل حقول الـ honeypot وتركها فارغة تمامًا.
 - **عزل صارم في Git وحزم npm:** مجلدات `context/*` (عدا `*.example`) و`logs/` و`logs/radar/` و`tracker/` و`*.pdf` و`browser-profile/` و`workspace/.chrome-profile/` و`.env` محجوبة بـ `.gitignore` وخطاف `.git/hooks/pre-commit` وفحص `npm run pack:check`.
-- **بوابات موافقة بشرية غير مشروطة (`APPROVE`):** وضع `dry_run: true` افتراضي، وأداة `batch-fill` لا تستدعي `.submit()` ولا تضغط Submit/Publish أبدًا، وكل إجراء حي ينتظر موافقة بشرية صريحة (`APPROVE` / `APPROVE PUBLISH` / `APPROVE <numbers>`).
+- **بوابات موافقة بشرية غير مشروطة (صفر Autopilot):** وضع `dry_run: true` افتراضي، ووضع Autopilot للإرسال التلقائي محذوف تمامًا، وأداتا `assist` و`batch-fill` لا تستدعيان `.submit()` ولا تضغطان Submit/Publish أبدًا، وكل إرسال نهائي يتطلب موافقة بشرية صريحة لمرة واحدة مرتبطة بالطلب وبصمة النموذج (`veycraft cdp approve-submit` ← `cdp click --approval-token <token>` أو النقر اليدوي في Chrome).
+
+### القيود المعروفة
+- **إيصالات الإطارات الخارجية أو البريد الإلكتروني فقط:** يفحص التقاط الإيصالات الصفحة المعروضة حيًا عبر CDP؛ وإذا ظهر التأكيد داخل إطار `iframe` من نطاق خارجي فقط أو عبر البريد الإلكتروني دون رسالة تأكيد في الصفحة، يُصنَّف بتحفظ كـ `submitted_unconfirmed` أو `submission_uncertain` حتى يؤكده المستخدم.
+- **المتابعات محلية بالكامل:** أوامر `veycraft followup` ولوحة التحكم تسجّل الحالة والملاحظات محليًا فقط دون خدمة إشعارات خلفية ودون أي إرسال تلقائي لرسائل البريد أو LinkedIn.
+- **بوابات الحسابات المؤسسية (`Workday` و`Taleo`):** مضبوطة عمدًا على `max_per_platform: 0` (`manual_handoff`) لحماية حسابات المرشح.
+- **ملفات PDF الممسوحة ضوئيًا (صور فقط):** تُكتشف وتُحجب عن الاستيراد الصامت الفارغ وتتطلب تشغيل OCR محلي أو تقديم نسخة PDF نصية أو DOCX أو Markdown.
 
 ![بطاقة الإثبات القابلة لإعادة الإنتاج لمشروع Veycraft](assets/proof-card.svg)
 
@@ -257,7 +274,7 @@ npm update -g veycraft && veycraft update --global
 # إزالة الأداة العالمية فقط (تبقى بياناتك في ~/.veycraft سليمة)
 npm uninstall -g veycraft
 
-# تشغيل كامل اختبارات التحقق (20/20 تقييم · 133/133 رحلة · 144/144 اختبار وحدة + pack:check)
+# تشغيل كامل اختبارات التحقق (فحص الصياغة، 20/20 تقييم، اختبارات الرحلات والوحدات + pack:check)
 npm run prepublishOnly
 ```
 
