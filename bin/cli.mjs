@@ -2029,7 +2029,7 @@ Quick Start:
   veycraft audit <cv.pdf|docx|md|txt|html|doc> [--share] Instant offline CV hygiene audit + PII-safe scorecard
   veycraft resume <extract|validate> <file> [--write] [--json] Local PDF/DOCX/MD/TXT/HTML structured resume extraction & schema validation
   veycraft match <jd.txt|jd.md|job.json> [--json]  Deterministic structured candidate-to-job matching with provenance & deal-breakers
-  veycraft triage <list|show|shortlist|reject|reset|prepare> [id] [--json] Unified discovery & persistent job triage workflow
+  veycraft triage <list|show|shortlist|reject|reset|prepare|package|review> [id] [--json] Unified discovery, triage & tailored CV prep workflow
 
 Core & Verification Commands:
   veycraft verify <dir|file> [--facts <json|md>]   Validate deliverables, ledgers, checkpoints, CV versions & plans

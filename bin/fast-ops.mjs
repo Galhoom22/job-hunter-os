@@ -1372,6 +1372,7 @@ export async function scanPublicFeeds(root, {
       match_dimensions: fit.dimensions,
       ...(fit.unverified_required.length ? { unverified_required: fit.unverified_required } : {}),
       ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
+      description: item.description ? item.description.slice(0, 2400) : item.snippet.slice(0, 160),
       snippet: item.snippet.slice(0, 160),
     });
   }
@@ -1725,6 +1726,7 @@ export async function scanAllConfiguredFeeds(root, {
         ...(prevSeen ? { seen_today: true } : {}),
         ...(fit.unverified_required.length ? { unverified_required: fit.unverified_required } : {}),
         ...(item.injection_flags.length ? { injection_flags: item.injection_flags } : {}),
+        description: item.description ? item.description.slice(0, 2400) : item.snippet.slice(0, 160),
         snippet: item.snippet.slice(0, 160),
       });
     }

@@ -35,6 +35,8 @@ import {
   listTriageJobs,
   setTriageDecision,
   startApplicationPreparation,
+  inspectTriagePreparationPackage,
+  reviewAndCorrectTriagePreparation,
 } from './job-triage.mjs';
 import { isObj } from './fs-safety.mjs';
 
@@ -608,6 +610,27 @@ export async function startUiServer({
         return;
       }
 
+      if (pathname === '/api/triage/package') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
+          return;
+        }
+        const jobId = parsedUrl.searchParams.get('id') || '';
+        if (!jobId.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Query parameter "id" is required.');
+        }
+        let pkgData;
+        try {
+          pkgData = inspectTriagePreparationPackage(workspaceRoot, jobId.trim(), { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed reading preparation package.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          throw new HttpApiError(400, 'triage_package_failed', msg);
+        }
+        sendJson(res, 200, pkgData, { isHead });
+        return;
+      }
+
       if (pathname === '/api/applications') {
         if (method !== 'GET' && method !== 'HEAD') {
           sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'GET, HEAD' } });
@@ -877,6 +900,7 @@ export async function startUiServer({
           result = startApplicationPreparation(workspaceRoot, {
             id: body.id.trim(),
             note: typeof body.note === 'string' ? body.note : null,
+            generatePdf: Boolean(body.generate_pdf),
           }, { home });
         } catch (err) {
           const msg = err && err.message ? String(err.message) : 'Failed starting application preparation.';
@@ -884,7 +908,42 @@ export async function startUiServer({
           if (msg.startsWith('must_shortlist_before_prepare') || msg.startsWith('already_applied')) {
             throw new HttpApiError(409, 'triage_prepare_blocked', msg);
           }
+          if (msg.startsWith('missing_candidate_resume')) {
+            throw new HttpApiError(422, 'missing_candidate_resume', msg);
+          }
           throw new HttpApiError(400, 'triage_prepare_failed', msg);
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/triage/review') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'Method not allowed.' } }, { extraHeaders: { Allow: 'POST' } });
+          return;
+        }
+        const body = await readJsonBodyBounded(req);
+        if (typeof body.id !== 'string' || !body.id.trim()) {
+          throw new HttpApiError(400, 'invalid_job_id', 'Field "id" must be a non-empty triage job id.');
+        }
+        let result;
+        try {
+          result = reviewAndCorrectTriagePreparation(workspaceRoot, {
+            id: body.id.trim(),
+            summaryOverride: typeof body.summary_override === 'string' ? body.summary_override : null,
+            confirmedFacts: Array.isArray(body.confirmed_facts) ? body.confirmed_facts.map(String) : [],
+            removedSkills: Array.isArray(body.removed_skills) ? body.removed_skills.map(String) : [],
+            reviewNote: typeof body.review_note === 'string' ? body.review_note : null,
+            markReviewed: Boolean(body.mark_reviewed),
+            generatePdf: Boolean(body.generate_pdf),
+          }, { home });
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'Failed saving preparation review/corrections.';
+          if (msg.startsWith('triage_job_not_found')) throw new HttpApiError(404, 'triage_job_not_found', msg);
+          if (msg.startsWith('already_applied') || msg.startsWith('preparation_not_started')) {
+            throw new HttpApiError(409, 'triage_review_blocked', msg);
+          }
+          throw new HttpApiError(400, 'triage_review_failed', msg);
         }
         sendJson(res, 200, result);
         return;

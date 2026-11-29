@@ -459,13 +459,152 @@ async function applyTriageDecision(jobId, decision, reopenDrawer = false) {
 async function triggerTriagePreparation(jobId) {
   try {
     const res = await apiPost('/api/triage/prepare', { id: jobId });
-    showToast(`Preparation started -> ${res.application.job_id} (approval still required before submit)`);
+    showToast(`Tailored preparation package ready (${res.package?.preparation_state || 'needs_user_review'}) — submission NOT authorized`);
     state.applications = null;
     await loadTriage();
     const updated = (state.triage?.items || []).find((j) => j.id === jobId);
-    if (updated) openTriageDrawer(updated, res.next_steps);
+    if (updated) {
+      openTriageDrawer(updated, res.next_steps);
+      await loadPreparationPackageIntoDrawer(jobId);
+    }
   } catch (err) {
     showToast(`Prepare error: ${err.message}`);
+    await loadTriage();
+  }
+}
+
+async function submitPreparationReview(jobId, payload) {
+  try {
+    const res = await apiPost('/api/triage/review', { id: jobId, ...payload });
+    showToast(`Saved preparation review (${res.package?.manifest?.cv_review_status || 'updated'}) — final submit still requires explicit approval`);
+    state.applications = null;
+    await loadTriage();
+    const updated = (state.triage?.items || []).find((j) => j.id === jobId);
+    if (updated) {
+      openTriageDrawer(updated);
+      await loadPreparationPackageIntoDrawer(jobId);
+    }
+  } catch (err) {
+    showToast(`Review error: ${err.message}`);
+  }
+}
+
+async function loadPreparationPackageIntoDrawer(jobId) {
+  const mount = document.getElementById('triage-prep-package-mount');
+  if (!mount) return;
+  mount.replaceChildren(h('div', { className: 'card', text: 'Loading isolated preparation package...' }));
+  try {
+    const data = await apiGet(`/api/triage/package?id=${encodeURIComponent(jobId)}`);
+    if (!data.exists || !data.package) {
+      mount.replaceChildren(h('p', { className: 'muted-text', text: 'No tailored package generated yet. Shortlist the job and click Start Preparation.' }));
+      return;
+    }
+    const pkg = data.package;
+    const man = pkg.manifest || {};
+    const cr = pkg.change_report || {};
+    const chk = pkg.missing_info_checklist || {};
+    const changes = Array.isArray(cr.changes) ? cr.changes : [];
+    const inferred = Array.isArray(cr.inferred_information) ? cr.inferred_information : [];
+    const missingItems = Array.isArray(chk.items) ? chk.items : [];
+    const unmet = cr.unmet_requirements || {};
+
+    const summaryInput = h('textarea', {
+      className: 'textarea',
+      rows: '3',
+      placeholder: 'Optional: override opening summary wording (original CV is never modified)...',
+      text: pkg.user_corrections?.summary_override || '',
+    });
+    const factInput = h('input', {
+      className: 'input',
+      type: 'text',
+      placeholder: 'Optional: add one user-confirmed fact or project highlight...',
+    });
+    const noteInput = h('input', {
+      className: 'input',
+      type: 'text',
+      placeholder: 'Optional review note...',
+      value: pkg.user_corrections?.review_note || '',
+    });
+
+    const buildPayload = (markReviewed) => ({
+      summary_override: summaryInput.value.trim() || undefined,
+      confirmed_facts: factInput.value.trim() ? [factInput.value.trim()] : [],
+      review_note: noteInput.value.trim() || undefined,
+      mark_reviewed: markReviewed,
+    });
+
+    mount.replaceChildren(
+      h('div', { className: 'card' },
+        h('div', { className: 'card-header' },
+          h('h3', { className: 'card-title', text: 'Tailored Application Package' }),
+          h('span', { className: statusPillClass(man.preparation_state === 'reviewed_ready_for_apply' ? 'ok' : 'warn'), text: man.preparation_state || 'needs_user_review' }),
+        ),
+        h('div', { className: 'filter-bar' },
+          h('span', { className: pkg.original_cv_intact ? 'pill pill-emerald' : 'pill pill-amber', text: pkg.original_cv_intact ? 'Original CV Untouched (SHA Verified)' : 'Original CV Reference Checked' }),
+          h('span', { className: man.source_owner_verified ? 'pill pill-emerald' : 'pill pill-amber', text: `Source owner_verified: ${Boolean(man.source_owner_verified)}` }),
+          h('span', { className: man.draft_owner_verified ? 'pill pill-blue' : 'pill pill-amber', text: `CV Review: ${man.cv_review_status || 'pending_user_review'}` }),
+          h('span', { className: 'pill pill-slate', text: `Attempt #${man.attempt_count || 1}` }),
+        ),
+        h('div', { className: 'list-stack' },
+          h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Isolated Folder' }), h('code', { className: 'md-inline-code', text: pkg.folder_rel })),
+          h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Original CV Ref' }), h('code', { className: 'md-inline-code', text: man.original_cv_ref?.path || 'context/cv.md' })),
+          h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Formats Generated' }), h('span', { text: `Markdown, HTML${man.pdf?.generated ? ', PDF' : ' (PDF optional)'}` })),
+        ),
+      ),
+      h('div', { className: 'card' },
+        h('h3', { className: 'card-title', text: `Proposed Changes (${changes.length}) & Fact Provenance` }),
+        changes.length === 0
+          ? h('p', { className: 'muted-text', text: 'No reordering needed; source verified resume already matched JD priority.' })
+          : h('div', { className: 'list-stack' }, changes.map((c) =>
+              h('div', { className: 'triage-meta-box' },
+                h('strong', { text: `${c.section} (${c.change_type})` }),
+                h('p', { text: `What: ${c.what_changed}` }),
+                h('p', { className: 'muted-text', text: `Why: ${c.why_changed}` }),
+                h('p', { className: 'muted-text', text: `Supporting Facts: ${(c.supporting_candidate_facts || []).join('; ') || 'none'}` }),
+                h('p', { className: 'muted-text', text: `Motivating JD Reqs: ${(c.motivating_job_requirements || []).join('; ') || 'none'}` }),
+              ),
+            )),
+        inferred.length > 0
+          ? h('div', { className: 'banner banner-warn' },
+              h('strong', { text: 'Inferred Information (NOT Upgraded to Verified): ' }),
+              h('span', { text: inferred.join(' · ') }),
+            )
+          : null,
+        (unmet.required_skills?.length > 0 || unmet.mandatory_failures?.length > 0)
+          ? h('div', { className: 'banner banner-error' },
+              h('strong', { text: 'Unmet Requirements (Deliberately Kept Out of Tailored CV): ' }),
+              h('span', { text: [...(unmet.required_skills || []).map((s) => `Missing req: ${s}`), ...(unmet.mandatory_failures || [])].join(' · ') }),
+            )
+          : null,
+      ),
+      missingItems.length > 0
+        ? h('div', { className: 'card' },
+            h('h3', { className: 'card-title', text: `Missing Information Requiring Confirmation (${missingItems.length})` }),
+            h('ul', null, missingItems.map((m) => h('li', { text: `[${String(m.severity || 'medium').toUpperCase()}] ${m.item}` }))),
+          )
+        : null,
+      pkg.resume_md
+        ? h('div', { className: 'card' },
+            h('h3', { className: 'card-title', text: 'Tailored CV Draft (Markdown Preview)' }),
+            h('pre', { className: 'code-snippet', text: pkg.resume_md }),
+          )
+        : null,
+      data.job?.triage_state !== 'applied'
+        ? h('div', { className: 'card' },
+            h('h3', { className: 'card-title', text: 'User Review & Corrections (Original CV Stays Untouched)' }),
+            h('p', { className: 'muted-text', text: 'Reviewing or approving this tailored CV NEVER authorizes final application submission.' }),
+            h('div', { className: 'field-group' }, h('label', { className: 'field-label', text: 'Summary Override (Optional)' }), summaryInput),
+            h('div', { className: 'field-group' }, h('label', { className: 'field-label', text: 'Add Confirmed Fact (Optional)' }), factInput),
+            h('div', { className: 'field-group' }, h('label', { className: 'field-label', text: 'Review Note (Optional)' }), noteInput),
+            h('div', { className: 'filter-bar' },
+              h('button', { className: 'btn btn-sm', type: 'button', text: 'Save Corrections (Keep Draft Pending)', onClick: () => submitPreparationReview(jobId, buildPayload(false)) }),
+              h('button', { className: 'btn btn-primary btn-sm', type: 'button', text: 'Mark CV Draft Reviewed (No Submit)', onClick: () => submitPreparationReview(jobId, buildPayload(true)) }),
+            ),
+          )
+        : null,
+    );
+  } catch (err) {
+    mount.replaceChildren(h('div', { className: 'banner banner-error', text: `Failed loading preparation package: ${err.message}` }));
   }
 }
 
@@ -539,24 +678,34 @@ function openTriageDrawer(job, nextSteps = null) {
           ? h('button', { className: 'btn btn-primary btn-sm', text: 'Start Preparation (No Submit)', onClick: () => triggerTriagePreparation(job.id) })
           : null,
       ),
-      job.triage_state === 'preparing_application'
+      job.triage_state === 'preparing_application' || job.has_preparation_package
         ? h('div', { className: 'list-stack' },
+            job.preparation_state ? h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Preparation State' }), h('span', { className: statusPillClass(job.preparation_state === 'failed' ? 'fail' : (job.preparation_state === 'reviewed_ready_for_apply' ? 'ok' : 'warn')), text: job.preparation_state })) : null,
+            job.preparation_error ? h('div', { className: 'banner banner-error', text: `Preparation Error: ${job.preparation_error}` }) : null,
             job.linked_job_id ? h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Linked Ledger Job ID' }), h('code', { className: 'md-inline-code', text: job.linked_job_id })) : null,
             job.resume_folder ? h('div', { className: 'list-row' }, h('span', { className: 'muted-text', text: 'Resume Folder' }), h('code', { className: 'md-inline-code', text: job.resume_folder })) : null,
             h('div', { className: 'filter-bar' },
+              h('button', {
+                className: 'btn btn-primary btn-sm',
+                type: 'button',
+                text: 'Inspect Tailored Package & Review',
+                onClick: () => loadPreparationPackageIntoDrawer(job.id),
+              }),
+              job.triage_state !== 'applied'
+                ? h('button', {
+                    className: 'btn btn-sm',
+                    type: 'button',
+                    text: job.preparation_state === 'failed' ? 'Retry Preparation' : 'Regenerate Draft',
+                    onClick: () => triggerTriagePreparation(job.id),
+                  })
+                : null,
               h('button', {
                 className: 'btn btn-sm',
                 text: 'Copy /tailor-cv Command',
                 onClick: () => copyText(nextSteps?.tailor_command || (job.url ? `/tailor-cv ${job.url}` : `/tailor-cv "${job.company} — ${job.title}"`), 'Copied /tailor-cv command'),
               }),
-              job.linked_job_id
-                ? h('button', {
-                    className: 'btn btn-sm',
-                    text: 'Copy Prepare Verification Cmd',
-                    onClick: () => copyText(nextSteps?.prepare_command || `veycraft career prepare --job-id ${job.linked_job_id}`, 'Copied prepare command'),
-                  })
-                : null,
             ),
+            h('div', { id: 'triage-prep-package-mount' }),
           )
         : null,
     ),

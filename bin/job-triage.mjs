@@ -21,6 +21,11 @@ import {
   recordApplication,
   SUBMITTED_STATUSES,
 } from './career-intelligence.mjs';
+import {
+  generateApplicationPreparationPackage,
+  readPreparationPackage,
+  applyUserReviewAndCorrections,
+} from './cv-tailor.mjs';
 
 export const TRIAGE_STORE_SCHEMA_VERSION = 1;
 export const TRIAGE_STORE_REL_PATH = 'logs/radar/triage-store.json';
@@ -731,6 +736,7 @@ export function upsertDiscoveredJobs(root, discoveredItems = [], {
         work_mode: prev.work_mode || cleanStr(raw.work_mode, 24) || (matchView?.location?.job_work_mode !== 'unspecified' ? matchView.location.job_work_mode : null),
         budget: prev.budget || cleanStr(raw.budget || raw.budget_raw, 60) || matchView?.salary?.job_salary?.raw || null,
         posted_at: prev.posted_at || cleanStr(raw.posted_at, 40) || null,
+        description: (cleanStr(raw.description, 2400)?.length || 0) > (prev.description?.length || 0) ? cleanStr(raw.description, 2400) : (prev.description || cleanStr(raw.snippet, 2400) || ''),
         snippet: (cleanStr(raw.snippet, 220)?.length || 0) > (prev.snippet?.length || 0) ? cleanStr(raw.snippet, 220) : prev.snippet,
         identity: nextIdentity,
         sources: mergedSources,
@@ -748,6 +754,10 @@ export function upsertDiscoveredJobs(root, discoveredItems = [], {
         linked_job_id: prev.linked_job_id || null,
         linked_application_id: prev.linked_application_id || null,
         preparation_started_at: prev.preparation_started_at || null,
+        preparation_state: prev.preparation_state || null,
+        cv_review_status: prev.cv_review_status || null,
+        preparation_error: prev.preparation_error || null,
+        preparation_attempts: Number(prev.preparation_attempts) || 0,
         resume_folder: prev.resume_folder || null,
         privacy_safe: true,
       };
@@ -765,6 +775,7 @@ export function upsertDiscoveredJobs(root, discoveredItems = [], {
         work_mode: cleanStr(raw.work_mode, 24) || (matchView?.location?.job_work_mode !== 'unspecified' ? matchView.location.job_work_mode : null),
         budget: cleanStr(raw.budget || raw.budget_raw, 60) || matchView?.salary?.job_salary?.raw || null,
         posted_at: cleanStr(raw.posted_at, 40) || null,
+        description: cleanStr(raw.description, 2400) || cleanStr(raw.snippet, 220) || '',
         snippet: cleanStr(raw.snippet, 220) || '',
         identity,
         sources: [incomingSource],
@@ -899,9 +910,14 @@ function resolveEffectiveJobView(item, ownerRecords) {
     linked_application_id: linkedAppId,
     ledger_status: ledgerStatus,
     resume_folder: resumeFolder,
+    preparation_state: item.preparation_state || null,
+    cv_review_status: item.cv_review_status || null,
+    preparation_error: item.preparation_error || null,
+    preparation_attempts: Number(item.preparation_attempts) || 0,
     can_shortlist: normalizedState !== 'applied' && normalizedState !== 'shortlisted',
     can_reject: normalizedState !== 'applied' && normalizedState !== 'rejected',
-    can_prepare: normalizedState === 'shortlisted',
+    can_prepare: normalizedState === 'shortlisted' || (normalizedState === 'preparing_application' && item.preparation_state === 'failed'),
+    has_preparation_package: Boolean(resumeFolder && normalizedState !== 'new' && normalizedState !== 'matched' && normalizedState !== 'review_needed' && normalizedState !== 'rejected'),
     submission_authorized: false,
     auto_submit: false,
     privacy_safe: true,
@@ -1075,9 +1091,13 @@ export function setTriageDecision(root, {
 export function startApplicationPreparation(root, {
   id,
   note = null,
+  generatePdf = false,
+  _failAfterArtifact = null,
 } = {}, {
   home = os.homedir(),
   nowIso = new Date().toISOString(),
+  detectBrowserImpl = undefined,
+  renderPdfImpl = null,
 } = {}) {
   const targetId = cleanStr(id, 120);
   if (!targetId) throw new Error('startApplicationPreparation requires a non-empty job id.');
@@ -1121,7 +1141,7 @@ export function startApplicationPreparation(root, {
   ].filter(Boolean);
 
   // Hand off cleanly into the existing canonical application ledger as a non-submitted record (`discovered`).
-  // Never submits and never authorizes final submission.
+  // Reuses existing ledger record on retry/re-prepare so zero duplicate records are ever created.
   let appRecord;
   const existingLedger = findMatchingLedgerRecord({ ...job, linked_job_id: linkedJobId }, ownerRecords);
   if (existingLedger) {
@@ -1146,11 +1166,59 @@ export function startApplicationPreparation(root, {
     appRecord = recRes.record;
   }
 
-  const resumeFolder = appRecord.cv_tailoring?.tailored_folder_rel
+  // Reuse existing canonical folder on repeated preparation / retry (never creates duplicate folders).
+  const resumeFolder = job.resume_folder
+    || appRecord.cv_tailoring?.tailored_folder_rel
     || computeCanonicalResumeFolderRel(appRecord.company, appRecord.title, appRecord.job_id);
   const applicationId = appRecord.application_id || computeApplicationId(appRecord.job_id);
 
+  // Generate isolated job-specific CV draft, change report, checklist, JD snapshot, and manifest.
+  let pkg = null;
   const items = loaded.doc.items.map(it => ({ ...it }));
+  try {
+    pkg = generateApplicationPreparationPackage(resolvedRoot, {
+      job: {
+        ...job,
+        required_skills: [
+          ...(job.match?.matched_required_skills || []),
+          ...(job.match?.missing_required_skills || []),
+        ],
+        preferred_skills: [
+          ...(job.match?.matched_preferred_skills || []),
+          ...(job.match?.missing_preferred_skills || []),
+        ],
+      },
+      linkedJobId: appRecord.job_id,
+      linkedApplicationId: applicationId,
+      triageId: job.id,
+      folderRel: resumeFolder,
+      generatePdf,
+      nowIso,
+      home,
+      ...(detectBrowserImpl ? { detectBrowserImpl } : {}),
+      renderPdfImpl,
+      _failAfterArtifact,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    items[idx] = {
+      ...items[idx],
+      user_decision: 'shortlisted',
+      decision_at: items[idx].decision_at || nowIso,
+      triage_state: 'preparing_application',
+      linked_job_id: appRecord.job_id,
+      linked_application_id: applicationId,
+      preparation_started_at: items[idx].preparation_started_at || nowIso,
+      preparation_state: 'failed',
+      cv_review_status: 'pending_user_review',
+      preparation_error: errMsg,
+      preparation_attempts: (Number(items[idx].preparation_attempts) || 0) + 1,
+      resume_folder: resumeFolder,
+    };
+    saveTriageStore(resolvedRoot, items, { home, nowIso });
+    throw err;
+  }
+
   items[idx] = {
     ...items[idx],
     user_decision: 'shortlisted',
@@ -1159,6 +1227,10 @@ export function startApplicationPreparation(root, {
     linked_job_id: appRecord.job_id,
     linked_application_id: applicationId,
     preparation_started_at: items[idx].preparation_started_at || nowIso,
+    preparation_state: pkg.manifest.preparation_state,
+    cv_review_status: pkg.manifest.cv_review_status,
+    preparation_error: null,
+    preparation_attempts: pkg.manifest.attempt_count,
     resume_folder: resumeFolder,
   };
   saveTriageStore(resolvedRoot, items, { home, nowIso });
@@ -1177,11 +1249,148 @@ export function startApplicationPreparation(root, {
       status: appRecord.status,
       resume_folder: resumeFolder,
     },
+    package: {
+      folder_rel: pkg.folder_rel,
+      preparation_state: pkg.manifest.preparation_state,
+      cv_review_status: pkg.manifest.cv_review_status,
+      resumed_from_interruption: pkg.resumed_from_interruption,
+      attempt_count: pkg.manifest.attempt_count,
+      original_cv_ref: pkg.manifest.original_cv_ref,
+      artifacts: pkg.manifest.artifacts,
+      pdf: pkg.pdf,
+      provenance_summary: pkg.manifest.provenance_summary,
+      change_report: pkg.change_report,
+      missing_info_checklist: pkg.missing_info_checklist,
+    },
     next_steps: {
       resume_folder: resumeFolder,
       tailor_command: job.url ? `/tailor-cv ${job.url}` : `/tailor-cv "${job.company} — ${job.title}"`,
+      review_command: `veycraft triage review ${job.id} --mark-reviewed`,
       prepare_command: `veycraft career prepare --job-id ${appRecord.job_id} --folder ${resumeFolder}`,
-      approval_policy: 'Preparation only. Final application submission ALWAYS requires explicit, per-application human approval.',
+      approval_policy: 'Preparation only. CV review/approval NEVER authorizes final application submission; explicit per-application human approval is always required.',
+    },
+  };
+}
+
+export function inspectTriagePreparationPackage(root, id, { home = os.homedir() } = {}) {
+  const job = getTriageJob(root, id, { home });
+  if (!job.resume_folder) {
+    return {
+      ok: true,
+      exists: false,
+      job,
+      package: null,
+      submission_authorized: false,
+      auto_submit: false,
+      privacy_safe: true,
+    };
+  }
+  const pkg = readPreparationPackage(root, job.resume_folder, { home });
+  return {
+    ok: true,
+    exists: pkg.exists,
+    job,
+    package: pkg.exists ? pkg : null,
+    submission_authorized: false,
+    auto_submit: false,
+    privacy_safe: true,
+  };
+}
+
+export function reviewAndCorrectTriagePreparation(root, {
+  id,
+  summaryOverride = null,
+  confirmedFacts = [],
+  removedSkills = [],
+  reviewNote = null,
+  markReviewed = false,
+  generatePdf = false,
+} = {}, {
+  home = os.homedir(),
+  nowIso = new Date().toISOString(),
+  detectBrowserImpl = undefined,
+  renderPdfImpl = null,
+} = {}) {
+  const targetId = cleanStr(id, 120);
+  if (!targetId) throw new Error('reviewAndCorrectTriagePreparation requires a non-empty job id.');
+
+  const resolvedRoot = path.resolve(root);
+  const loaded = loadTriageStore(resolvedRoot, { home });
+  const ownerRecords = loadOwnerLedgerRecordsReadOnly(resolvedRoot, { home });
+  const idx = loaded.doc.items.findIndex(it => it.id === targetId || it.linked_job_id === targetId);
+  if (idx < 0) {
+    throw new Error(`triage_job_not_found: No discovered job found with id "${targetId}".`);
+  }
+  const job = resolveEffectiveJobView(loaded.doc.items[idx], ownerRecords);
+  if (job.triage_state === 'applied') {
+    throw new Error(`already_applied: Job "${targetId}" is already applied; refusing to modify preparation package.`);
+  }
+  if (!job.resume_folder || !job.linked_job_id) {
+    throw new Error(`preparation_not_started: Run \`veycraft triage prepare ${job.id}\` before reviewing or applying corrections.`);
+  }
+
+  const corrections = {
+    ...(typeof summaryOverride === 'string' && summaryOverride.trim() ? { summary_override: summaryOverride.trim() } : {}),
+    confirmed_facts: Array.isArray(confirmedFacts) ? confirmedFacts.filter(Boolean) : [],
+    removed_skills: Array.isArray(removedSkills) ? removedSkills.filter(Boolean) : [],
+    ...(typeof reviewNote === 'string' && reviewNote.trim() ? { review_note: reviewNote.trim() } : {}),
+  };
+
+  const pkg = applyUserReviewAndCorrections(resolvedRoot, {
+    job: {
+      ...job,
+      required_skills: [
+        ...(job.match?.matched_required_skills || []),
+        ...(job.match?.missing_required_skills || []),
+      ],
+      preferred_skills: [
+        ...(job.match?.matched_preferred_skills || []),
+        ...(job.match?.missing_preferred_skills || []),
+      ],
+    },
+    linkedJobId: job.linked_job_id,
+    linkedApplicationId: job.linked_application_id,
+    triageId: job.id,
+    folderRel: job.resume_folder,
+    corrections,
+    markReviewed: Boolean(markReviewed),
+    syncCareerPrepare: Boolean(markReviewed),
+    generatePdf: Boolean(generatePdf),
+    nowIso,
+    home,
+    ...(detectBrowserImpl ? { detectBrowserImpl } : {}),
+    renderPdfImpl,
+  });
+
+  const items = loaded.doc.items.map(it => ({ ...it }));
+  items[idx] = {
+    ...items[idx],
+    preparation_state: pkg.manifest.preparation_state,
+    cv_review_status: pkg.manifest.cv_review_status,
+    preparation_error: null,
+    preparation_attempts: pkg.manifest.attempt_count,
+  };
+  saveTriageStore(resolvedRoot, items, { home, nowIso });
+
+  const freshOwnerRecords = loadOwnerLedgerRecordsReadOnly(resolvedRoot, { home });
+  const updatedView = resolveEffectiveJobView(items[idx], freshOwnerRecords);
+
+  return {
+    ok: true,
+    submission_authorized: false,
+    auto_submit: false,
+    cv_review_does_not_authorize_submit: true,
+    job: updatedView,
+    ledger_prepared: pkg.ledger_prepared,
+    ledger_status: pkg.ledger_status,
+    package: {
+      folder_rel: pkg.folder_rel,
+      manifest: pkg.manifest,
+      resume_md: pkg.resume_md,
+      change_report: pkg.change_report,
+      missing_info_checklist: pkg.missing_info_checklist,
+      provenance_categories: pkg.provenance_categories,
+      pdf: pkg.pdf,
     },
   };
 }
@@ -1196,6 +1405,11 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
   let query = null;
   let mandatoryOnly = false;
   let note = null;
+  let generatePdf = false;
+  let markReviewed = false;
+  let summaryOverride = null;
+  const confirmedFacts = [];
+  const removedSkills = [];
   const pos = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -1203,6 +1417,8 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
     if (a === '--json') json = true;
     else if (a === '--help' || a === '-h') help = true;
     else if (a === '--mandatory-only') mandatoryOnly = true;
+    else if (a === '--pdf') generatePdf = true;
+    else if (a === '--mark-reviewed') markReviewed = true;
     else if (a === '--state') {
       stateFilter = args[++i];
       if (!stateFilter || stateFilter.startsWith('-')) throw new Error('Option --state requires a triage state.');
@@ -1218,6 +1434,23 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
       if (note === undefined) throw new Error('Option --note requires a text string.');
     } else if (a.startsWith('--note=')) {
       note = a.slice(7);
+    } else if (a === '--summary') {
+      summaryOverride = args[++i];
+      if (summaryOverride === undefined) throw new Error('Option --summary requires a summary text string.');
+    } else if (a.startsWith('--summary=')) {
+      summaryOverride = a.slice(10);
+    } else if (a === '--confirm-fact') {
+      const f = args[++i];
+      if (!f) throw new Error('Option --confirm-fact requires a fact string.');
+      confirmedFacts.push(f);
+    } else if (a.startsWith('--confirm-fact=')) {
+      confirmedFacts.push(a.slice(15));
+    } else if (a === '--remove-skill') {
+      const s = args[++i];
+      if (!s) throw new Error('Option --remove-skill requires a skill name.');
+      removedSkills.push(s);
+    } else if (a.startsWith('--remove-skill=')) {
+      removedSkills.push(a.slice(15));
     } else if (a.startsWith('-')) {
       throw new Error(`Unknown option for \`veycraft triage\`: "${a}".`);
     } else {
@@ -1237,9 +1470,11 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
         '  veycraft triage shortlist <job-triage-id> [--note "<text>"] [--json]',
         '  veycraft triage reject <job-triage-id> [--note "<text>"] [--json]',
         '  veycraft triage reset <job-triage-id> [--json]',
-        '  veycraft triage prepare <job-triage-id> [--note "<text>"] [--json]',
+        '  veycraft triage prepare <job-triage-id> [--pdf] [--note "<text>"] [--json]',
+        '  veycraft triage package <job-triage-id> [--json]',
+        '  veycraft triage review <job-triage-id> [--summary "<text>"] [--confirm-fact "<fact>"] [--remove-skill "<skill>"] [--note "<text>"] [--mark-reviewed] [--pdf] [--json]',
         '',
-        'Unified Discovery & Triage CLI: persists user decisions across rescans and connects shortlisted jobs to application preparation without automatic submission.',
+        'Unified Discovery, Triage & Tailored Preparation CLI: persists user decisions across rescans, generates job-specific CV packages without touching the original CV, and never authorizes automatic submission.',
       ],
     };
   }
@@ -1256,7 +1491,8 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
           const scoreTxt = j.match ? `${j.match.score}/100 (${j.match.confidence_level})` : 'unscored';
           const warnTxt = j.match?.has_mandatory_failure ? ' [MANDATORY FAILURE]' : '';
           const srcTxt = j.sources?.length > 1 ? ` [${j.sources.length} feeds]` : '';
-          return `- ${j.id} [${j.triage_state_label}] ${scoreTxt}${warnTxt}${srcTxt} — ${j.company}: ${j.title}`;
+          const prepTxt = j.preparation_state ? ` [prep: ${j.preparation_state}]` : '';
+          return `- ${j.id} [${j.triage_state_label}]${prepTxt} ${scoreTxt}${warnTxt}${srcTxt} — ${j.company}: ${j.title}`;
         }),
       ],
     };
@@ -1271,7 +1507,7 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
       data: { ok: true, job },
       lines: [
         `${job.company} — ${job.title} (${job.id})`,
-        `State: ${job.triage_state_label}${job.user_decision ? ` (user decision: ${job.user_decision})` : ''}`,
+        `State: ${job.triage_state_label}${job.user_decision ? ` (user decision: ${job.user_decision})` : ''}${job.preparation_state ? ` · prep: ${job.preparation_state}` : ''}`,
         `Match: ${job.match?.score ?? 0}/100 (${job.match?.score_10 ?? 0}/10, confidence: ${job.match?.confidence ?? 0}% ${job.match?.confidence_level || 'low'})`,
         ...(job.match?.has_mandatory_failure ? [`Mandatory Failures: ${(job.match.mandatory_failures || []).join('; ')}`] : []),
         `Matched Required Skills: ${(job.match?.matched_required_skills || []).join(', ') || 'none'}`,
@@ -1299,17 +1535,62 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
 
   if (sub === 'prepare') {
     const id = pos[1];
-    const res = startApplicationPreparation(root, { id, note }, { home });
+    const res = startApplicationPreparation(root, { id, note, generatePdf }, { home });
     return {
       json,
       exitCode: 0,
       data: res,
       lines: [
-        `Preparation started for ${res.job.id} -> linked application ${res.application.job_id} (${res.application.application_id})`,
-        `Resume folder: ${res.next_steps.resume_folder}`,
-        `Next (tailor): ${res.next_steps.tailor_command}`,
-        `Next (verify package): ${res.next_steps.prepare_command}`,
+        `Tailored preparation package generated for ${res.job.id} -> linked application ${res.application.job_id} (${res.application.application_id})`,
+        `Folder: ${res.package.folder_rel} (state: ${res.package.preparation_state}, attempt: ${res.package.attempt_count}${res.package.resumed_from_interruption ? ', resumed after interruption' : ''})`,
+        `Artifacts: resume.md, resume.html, change-report.md, missing-info-checklist.md, match-report.json, preparation-manifest.json${res.package.pdf.generated ? ', resume.pdf' : ''}`,
+        `Changes: ${res.package.change_report.changes_count} · Missing/Confirmation Items: ${res.package.missing_info_checklist.items.length}`,
+        `Next (review/confirm): ${res.next_steps.review_command}`,
         `Policy: ${res.next_steps.approval_policy}`,
+      ],
+    };
+  }
+
+  if (sub === 'package') {
+    const id = pos[1];
+    const res = inspectTriagePreparationPackage(root, id, { home });
+    return {
+      json,
+      exitCode: 0,
+      data: res,
+      lines: res.exists
+        ? [
+            `Preparation Package: ${res.package.folder_rel} (${res.package.manifest.preparation_state})`,
+            `Original CV: ${res.package.manifest.original_cv_ref?.path} (intact=${res.package.original_cv_intact})`,
+            `CV Review Status: ${res.package.manifest.cv_review_status} · Source Owner Verified: ${res.package.manifest.source_owner_verified}`,
+            `Changes: ${res.package.change_report?.changes_count ?? 0} · Missing Info Items: ${res.package.missing_info_checklist?.items?.length ?? 0}`,
+            `Submission Authorized: false (CV review never authorizes final submission)`,
+          ]
+        : [
+            `No preparation package generated yet for ${res.job.id}. Run \`veycraft triage prepare ${res.job.id}\` after shortlisting.`,
+          ],
+    };
+  }
+
+  if (sub === 'review') {
+    const id = pos[1];
+    const res = reviewAndCorrectTriagePreparation(root, {
+      id,
+      summaryOverride,
+      confirmedFacts,
+      removedSkills,
+      reviewNote: note,
+      markReviewed,
+      generatePdf,
+    }, { home });
+    return {
+      json,
+      exitCode: 0,
+      data: res,
+      lines: [
+        `Updated preparation package for ${res.job.id} (${res.package.folder_rel}) -> ${res.package.manifest.preparation_state} (${res.package.manifest.cv_review_status})`,
+        ...(res.ledger_prepared ? [`Verified in application ledger -> status: ${res.ledger_status}`] : []),
+        'Policy: Reviewing or approving a tailored CV NEVER authorizes final application submission.',
       ],
     };
   }
