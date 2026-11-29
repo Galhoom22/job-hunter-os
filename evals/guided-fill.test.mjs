@@ -519,16 +519,16 @@ test('4. Real local mock browser E2E: fills verified fields, attaches reviewed P
   const mockAppUrl = `http://127.0.0.1:${mockPort}/jobs/acmecloud/senior-backend-engineer`;
 
   await withChromeTestLock('guided-fill-e2e', async () => {
-    const chrome = await launchIsolatedHeadlessChrome({
-      browserBin,
-      profileDir: path.join(ws, 'workspace', '.chrome-profile'),
-      closeCdpBrowserImpl: closeCdpBrowser,
-      root: ws,
-      home: fakeHome,
-    });
-    const cdpPort = chrome.port;
-
+    let chrome = null;
     try {
+      chrome = await launchIsolatedHeadlessChrome({
+        browserBin,
+        profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: ws,
+        home: fakeHome,
+      });
+      const cdpPort = chrome.port;
       const { triageId } = setupReviewedJob(ws, {
         company: 'Acme Cloud',
         title: 'Senior Backend Engineer',
@@ -617,7 +617,7 @@ test('4. Real local mock browser E2E: fills verified fields, attaches reviewed P
       assert.notEqual(blockedClick.exitCode, 0, 'Final submit click without per-application approval token MUST remain blocked');
       assert.match(String(blockedClick.data.blocked_by || ''), /approval|submit/i);
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => mockServer.close(() => resolve()));
       try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore transient Windows Chrome profile handle release */ }
       try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }

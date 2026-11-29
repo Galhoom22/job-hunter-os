@@ -281,16 +281,16 @@ test('1. Cohesive P1.1-P1.6 E2E workflow: CV ingestion -> matching -> deduplicat
   const wrongJobUrl = `http://127.0.0.1:${mockPort}/jobs/othercorp/staff-role`;
 
   await withChromeTestLock('p17-cohesive-e2e', async () => {
-    const chrome = await launchIsolatedHeadlessChrome({
-      browserBin,
-      profileDir: path.join(ws, 'workspace', '.chrome-profile'),
-      closeCdpBrowserImpl: closeCdpBrowser,
-      root: ws,
-      home: fakeHome,
-    });
-    const cdpPort = chrome.port;
-
+    let chrome = null;
     try {
+      chrome = await launchIsolatedHeadlessChrome({
+        browserBin,
+        profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: ws,
+        home: fakeHome,
+      });
+      const cdpPort = chrome.port;
       const targetJobInput = {
         id: 'acme-be-7714',
         company: 'Acme Cloud',
@@ -649,7 +649,7 @@ test('1. Cohesive P1.1-P1.6 E2E workflow: CV ingestion -> matching -> deduplicat
       // Final original CV immutability verification
       assert.equal(sha256File(origPdfPath), originalPdfSha, 'Original CV must remain byte-for-byte identical across the entire E2E workflow');
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => mockServer.close(() => resolve()));
       try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
       try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }

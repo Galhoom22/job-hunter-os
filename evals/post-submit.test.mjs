@@ -455,16 +455,16 @@ test('4. Real local mock browser E2E: captures confirmed receipt via headless Ch
   const confirmUrl = `http://127.0.0.1:${mockPort}/jobs/acmecloud/senior-backend/confirmation`;
 
   await withChromeTestLock('post-submit-e2e', async () => {
-    const chrome = await launchIsolatedHeadlessChrome({
-      browserBin,
-      profileDir: path.join(ws, 'workspace', '.chrome-profile'),
-      closeCdpBrowserImpl: closeCdpBrowser,
-      root: ws,
-      home: fakeHome,
-    });
-    const cdpPort = chrome.port;
-
+    let chrome = null;
     try {
+      chrome = await launchIsolatedHeadlessChrome({
+        browserBin,
+        profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: ws,
+        home: fakeHome,
+      });
+      const cdpPort = chrome.port;
       const { triageId } = setupPreparedJob(ws, { company: 'Acme Cloud', url: jobUrl });
 
       // Verify P0 approval gate STILL blocks clicking Submit on the form page before user submits
@@ -497,7 +497,7 @@ test('4. Real local mock browser E2E: captures confirmed receipt via headless Ch
       assert.equal(storedRaw.includes('sk_live_1234567890abcdef123456'), false);
       assert.equal(captured.follow_up.follow_up_date_source, 'user_rule_preferences');
     } finally {
-      await chrome.close();
+      if (chrome) await chrome.close();
       await new Promise((resolve) => mockServer.close(() => resolve()));
       try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
       try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }

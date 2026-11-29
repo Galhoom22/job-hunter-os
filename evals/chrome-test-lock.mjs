@@ -4,7 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const LOCK_PATH = path.join(os.tmpdir(), 'veycraft-chrome-e2e.lock');
 const DEFAULT_STALE_MS = 120_000;
@@ -167,12 +167,34 @@ export async function launchIsolatedHeadlessChrome({
   const cdpPort = port || await getFreeLocalPort();
   fs.mkdirSync(profileDir, { recursive: true });
 
+  // When CI smoke tests redirect HOME/USERPROFILE to an empty temp directory,
+  // Chrome's OS Keychain (macOS) and DPAPI/COM sandbox (Windows) can stall even
+  // though all browser state is already isolated inside `--user-data-dir`.
+  // Restore the real OS home in Chrome's subprocess env ONLY; Veycraft workspace
+  // and profile data remain 100% isolated inside `profileDir`.
+  const spawnEnv = { ...process.env };
+  try {
+    const realOsHome = process.platform === 'win32'
+      ? ((process.env.HOMEDRIVE && process.env.HOMEPATH) ? path.join(process.env.HOMEDRIVE, process.env.HOMEPATH) : os.userInfo().homedir)
+      : os.userInfo().homedir;
+    if (realOsHome && fs.existsSync(realOsHome)) {
+      spawnEnv.HOME = realOsHome;
+      if (process.platform === 'win32') spawnEnv.USERPROFILE = realOsHome;
+    }
+  } catch { /* fallback to inherited env */ }
+
   const proc = spawn(
     browserBin,
     [
       '--headless=new',
       '--disable-gpu',
       ...(process.platform === 'linux' && process.env.CI === 'true' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+      '--use-mock-keychain',
+      '--password-store=basic',
+      '--no-proxy-server',
+      '--disable-extensions',
+      '--disable-component-update',
+      '--disable-crash-reporter',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
@@ -183,7 +205,7 @@ export async function launchIsolatedHeadlessChrome({
       `--user-data-dir=${profileDir}`,
       'about:blank',
     ],
-    { stdio: 'ignore', windowsHide: true },
+    { stdio: 'ignore', windowsHide: true, env: spawnEnv },
   );
 
   const deadline = Date.now() + timeoutMs;
@@ -209,7 +231,12 @@ export async function launchIsolatedHeadlessChrome({
   }
 
   if (!ready) {
-    try { if (proc.exitCode === null) proc.kill(); } catch { /* ignore */ }
+    if (proc.exitCode === null) {
+      if (process.platform === 'win32' && proc.pid) {
+        try { spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); } catch { /* ignore */ }
+      }
+      try { proc.kill(); } catch { /* ignore */ }
+    }
     throw new Error(`Isolated headless Chrome CDP on 127.0.0.1:${cdpPort} failed to become ready within ${timeoutMs}ms.`);
   }
 
@@ -221,6 +248,9 @@ export async function launchIsolatedHeadlessChrome({
       await closeCdpBrowserImpl({ root, port: cdpPort, portExplicit: true, home, timeoutMs: 3000 }).catch(() => {});
     }
     if (proc.exitCode === null) {
+      if (process.platform === 'win32' && proc.pid) {
+        try { spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); } catch { /* ignore */ }
+      }
       try { proc.kill(); } catch { /* ignore */ }
     }
     const waitEnd = Date.now() + 2000;
