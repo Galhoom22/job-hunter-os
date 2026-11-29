@@ -17,7 +17,7 @@
         "playwright"
       ],
       "preconditions": [
-        "Playwright MCP connected with persistent ./browser-profile",
+        "Playwright MCP or native CDP connected with persistent ./workspace/.chrome-profile",
         "readiness gates audited via skills/00-interrogate-and-onboard.md and fresh launch consent given"
       ],
       "requires_skills": [

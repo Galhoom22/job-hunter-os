@@ -33,7 +33,7 @@ if ($env:VEYCRAFT_HOME) {
 if ($Uninstall) {
   Write-Host "[veycraft] Safe Uninstall Guide (no personal data deleted):"
   Write-Host "  1. If installed globally via npm: npm uninstall -g veycraft"
-  Write-Host "  2. Your private career data in $HomeDir (context/, logs/, browser-profile/) is preserved."
+  Write-Host "  2. Your private career data in $HomeDir (context/, logs/, workspace/.chrome-profile/, and any legacy browser-profile/) is preserved."
   Write-Host "  3. To remove Veycraft files completely later (optional): Remove-Item -Recurse -Force `"$HomeDir`""
   exit 0
 }
@@ -43,7 +43,7 @@ if ($DryRun) {
   Write-Host "  Repository:  $RepoUrl"
   Write-Host "  Target Home: $HomeDir"
   Write-Host "  Actions:     clone/pull repo -> verify Node >= 22 -> run 'node $HomeDir\bin\cli.mjs init --global'"
-  Write-Host "  Preserved:   $HomeDir\context\, $HomeDir\logs\, $HomeDir\browser-profile\, existing custom IDE rules"
+  Write-Host "  Preserved:   $HomeDir\context\, $HomeDir\logs\, $HomeDir\workspace\.chrome-profile\, existing custom IDE rules"
   exit 0
 }
 
@@ -63,7 +63,7 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 }
 
 if (Test-Path (Join-Path $HomeDir ".git")) {
-  Write-Host "[veycraft] Updating existing checkout (preserving context/, logs/, browser-profile/)..."
+  Write-Host "[veycraft] Updating existing checkout (preserving context/, logs/, workspace/.chrome-profile/, and any legacy browser-profile/)..."
   git -C $HomeDir remote set-url origin $RepoUrl 2>$null
   git -C $HomeDir pull --ff-only origin main
 } elseif (-not (Test-Path $HomeDir)) {
@@ -84,7 +84,7 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     (Join-Path $HomeDir "logs\resumes"),
     (Join-Path $HomeDir "logs\screenshots"),
     (Join-Path $HomeDir "assets"),
-    (Join-Path $HomeDir "browser-profile")
+    (Join-Path $HomeDir "workspace\.chrome-profile")
   )
   foreach ($t in $targets) { New-Item -ItemType Directory -Force -Path $t | Out-Null }
 

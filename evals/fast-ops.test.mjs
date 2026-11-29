@@ -701,7 +701,7 @@ test('9. Cold-start init -> onboard -> brief replaces untouched .example starter
   }
 });
 
-test('10. Autopilot config defaults safe (auto_submit: false), preserves across brief recompiles, and drives zero-question CV decisions', () => {
+test('10. Autopilot auto_submit is permanently disabled (removed), brief rejects --autopilot, and CV thresholds still drive zero-question CV decisions', () => {
   const ws = makeTempWs();
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-autopilot-home-'));
   try {
@@ -715,19 +715,19 @@ test('10. Autopilot config defaults safe (auto_submit: false), preserves across 
     assert.equal(initial.brief.autopilot.reuse_cv_threshold, 8.5);
     assert.equal(initial.brief.autopilot.tailor_cv_threshold, 6.5);
 
-    // normalizeAutopilotConfig rejects truthy strings and out-of-range thresholds safely
+    // normalizeAutopilotConfig ALWAYS forces auto_submit: false even when true is supplied
     assert.deepEqual(normalizeAutopilotConfig({ auto_submit: 'true', reuse_cv_threshold: 99, tailor_cv_threshold: -2 }), {
       auto_submit: false,
       reuse_cv_threshold: 8.5,
       tailor_cv_threshold: 6.5,
     });
     assert.deepEqual(normalizeAutopilotConfig({ auto_submit: true, reuse_cv_threshold: 7.0, tailor_cv_threshold: 8.0 }), {
-      auto_submit: true,
+      auto_submit: false,
       reuse_cv_threshold: 7.0,
       tailor_cv_threshold: 7.0,
     });
 
-    // Zero-question CV decision policy
+    // Zero-question CV decision policy remains active for non-submitting preparation
     assert.equal(decideCvStrategy(9.0, { coreStackCovered: true, jdEmphasisMismatch: false }).action, 'reuse_baseline');
     assert.equal(decideCvStrategy(8.5, { coreStackCovered: true, jdEmphasisMismatch: false }).action, 'reuse_baseline');
     assert.equal(decideCvStrategy(8.8, { coreStackCovered: true, jdEmphasisMismatch: true }).action, 'tailor_pdf');
@@ -736,35 +736,36 @@ test('10. Autopilot config defaults safe (auto_submit: false), preserves across 
     assert.equal(decideCvStrategy(6.5).action, 'tailor_pdf');
     assert.equal(decideCvStrategy(6.4).action, 'skip');
 
-    // Opt-in via CLI `veycraft brief --autopilot` persists in context/brief.json
+    // CLI `veycraft brief --autopilot` is REJECTED clearly
     const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, VEYCRAFT_HOME: path.join(fakeHome, '.veycraft'), NO_COLOR: '1' };
-    const enableRes = spawnSync(
+    const rejectedRes = spawnSync(
       process.execPath,
-      [CLI_PATH, 'brief', '--autopilot', '--reuse-cv-threshold', '8.5', '--tailor-cv-threshold', '6.5', '--json'],
+      [CLI_PATH, 'brief', '--autopilot', '--json'],
       { cwd: ws, env, encoding: 'utf8', timeout: 10000 },
     );
-    assert.equal(enableRes.status, 0, enableRes.stderr);
-    const enabled = JSON.parse(enableRes.stdout);
-    assert.equal(enabled.brief.autopilot.auto_submit, true);
-    assert.ok(enabled.est_tokens <= 400);
+    assert.notEqual(rejectedRes.status, 0, 'veycraft brief --autopilot must be rejected');
+    assert.match(rejectedRes.stderr + rejectedRes.stdout, /removed|explicit.*human approval/i);
 
-    // Editing context/cv.md invalidates cache and recompiles WITHOUT wiping user's opt-in autopilot setting
-    fs.appendFileSync(path.join(ws, 'context', 'cv.md'), '\n- Built deterministic test harness with zero dependencies.\n', 'utf8');
-    const recompiled = compileCandidateBrief(ws, { home: fakeHome });
-    assert.equal(recompiled.cached, false);
-    assert.equal(recompiled.brief.autopilot.auto_submit, true);
-    assert.equal(recompiled.brief.autopilot.reuse_cv_threshold, 8.5);
-    assert.equal(recompiled.brief.autopilot.tailor_cv_threshold, 6.5);
-
-    // Disabling via --no-autopilot returns to safe default
-    const disableRes = spawnSync(
+    // Configuring non-submitting CV thresholds still works & persists across recompiles with auto_submit: false
+    const threshRes = spawnSync(
       process.execPath,
-      [CLI_PATH, 'brief', '--no-autopilot', '--json'],
+      [CLI_PATH, 'brief', '--reuse-cv-threshold', '8.0', '--tailor-cv-threshold', '6.0', '--json'],
       { cwd: ws, env, encoding: 'utf8', timeout: 10000 },
     );
-    assert.equal(disableRes.status, 0, disableRes.stderr);
-    const disabled = JSON.parse(disableRes.stdout);
-    assert.equal(disabled.brief.autopilot.auto_submit, false);
+    assert.equal(threshRes.status, 0, threshRes.stderr);
+    const updated = JSON.parse(threshRes.stdout);
+    assert.equal(updated.brief.autopilot.auto_submit, false);
+    assert.equal(updated.brief.autopilot.reuse_cv_threshold, 8.0);
+    assert.equal(updated.brief.autopilot.tailor_cv_threshold, 6.0);
+    assert.ok(updated.est_tokens <= 400);
+
+    // Even if a legacy brief.json on disk contains auto_submit: true, compileCandidateBrief forces auto_submit: false
+    const briefPath = path.join(ws, 'context', 'brief.json');
+    const tampered = JSON.parse(fs.readFileSync(briefPath, 'utf8'));
+    tampered.autopilot.auto_submit = true;
+    fs.writeFileSync(briefPath, JSON.stringify(tampered), 'utf8');
+    const reread = compileCandidateBrief(ws, { home: fakeHome });
+    assert.equal(reread.brief.autopilot.auto_submit, false);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });
@@ -1024,6 +1025,79 @@ test('14. Step 7 Radar Memory (seen.json, same-day append, ETag 304, 503 retry, 
     const agentsBytes = fs.statSync(path.join(REPO_ROOT, 'AGENTS.md')).size;
     const registryBytes = fs.statSync(path.join(REPO_ROOT, 'skills', 'REGISTRY.md')).size;
     assert.ok(agentsBytes + registryBytes < 21000, `Expected slimmed session preamble < 21 KB (was 56 KB), got ${agentsBytes + registryBytes} bytes`);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('15. P0.4 compileCandidateBrief understands preferences.yaml.example aliases (salary_min_usd_month, min_salary, min_budget, remote_ok, work_mode, remote_only)', () => {
+  const ws = makeTempWs();
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-prefs-home-'));
+  try {
+    writeSampleContext(ws);
+
+    // 1. Real customized preferences using exact keys from context/preferences.yaml.example
+    const exampleTemplate = fs.readFileSync(path.join(REPO_ROOT, 'context', 'preferences.yaml.example'), 'utf8');
+    const customizedExample = exampleTemplate
+      .replace('spam-recruiting.example', 'noisy-agency.test')
+      .replace('current-employer.example', 'old-corp.test')
+      .replace('Example Spam Corp', 'BadRecruiter LLC')
+      .replace('Example Spam Corp', 'BadRecruiter LLC');
+    fs.writeFileSync(path.join(ws, 'context', 'preferences.yaml'), customizedExample, 'utf8');
+
+    const resExample = compileCandidateBrief(ws, { refresh: true, home: fakeHome });
+    assert.equal(resExample.brief_ready, true);
+    assert.equal(resExample.brief.rate_floor.min_budget, 2500, 'Must parse salary_min_usd_month from preferences.yaml.example');
+    assert.equal(resExample.brief.constraints.remote_ok, true, 'Must parse remote_ok: true');
+    assert.equal(resExample.brief.constraints.remote_only, false, 'remote_ok: true means remote acceptable, NOT remote_only: true');
+    assert.ok(Array.isArray(resExample.brief.constraints.locations) && resExample.brief.constraints.locations.includes('Cairo'), 'Must preserve configured locations alongside remote_ok: true');
+    assert.ok(resExample.brief.constraints.blacklist.includes('BadRecruiter LLC'));
+    assert.ok(resExample.brief.constraints.blacklist.includes('noisy-agency.test'));
+
+    // 2. remote_ok: false sets remote_only: false
+    fs.writeFileSync(
+      path.join(ws, 'context', 'preferences.yaml'),
+      'salary_min_usd_month: 3200\nremote_ok: false\nblacklist_companies: ["AvoidCo"]\n',
+      'utf8',
+    );
+    const resRemoteFalse = compileCandidateBrief(ws, { refresh: true, home: fakeHome });
+    assert.equal(resRemoteFalse.brief.rate_floor.min_budget, 3200);
+    assert.equal(resRemoteFalse.brief.constraints.remote_only, false);
+    assert.equal(resRemoteFalse.brief.constraints.remote_ok, false);
+    assert.ok(resRemoteFalse.brief.constraints.blacklist.includes('AvoidCo'));
+
+    // 2b. Explicit remote_only: true sets remote_only: true
+    fs.writeFileSync(
+      path.join(ws, 'context', 'preferences.yaml'),
+      'salary_min_usd_month: 3800\nremote_ok: true\nremote_only: true\n',
+      'utf8',
+    );
+    const resRemoteOnlyTrue = compileCandidateBrief(ws, { refresh: true, home: fakeHome });
+    assert.equal(resRemoteOnlyTrue.brief.constraints.remote_ok, true);
+    assert.equal(resRemoteOnlyTrue.brief.constraints.remote_only, true);
+
+    // 3. min_salary + work_mode: hybrid
+    fs.writeFileSync(
+      path.join(ws, 'context', 'preferences.yaml'),
+      'min_salary: 4500\nwork_mode: hybrid\ncurrency: EUR\n',
+      'utf8',
+    );
+    const resHybrid = compileCandidateBrief(ws, { refresh: true, home: fakeHome });
+    assert.equal(resHybrid.brief.rate_floor.min_budget, 4500);
+    assert.equal(resHybrid.brief.rate_floor.currency, 'EUR');
+    assert.equal(resHybrid.brief.constraints.remote_only, false);
+    assert.equal(resHybrid.brief.constraints.work_mode, 'hybrid');
+
+    // 4. min_budget + remote_only: false overrides work_mode: remote predictably
+    fs.writeFileSync(
+      path.join(ws, 'context', 'preferences.yaml'),
+      'min_budget: 5000\nwork_mode: remote\nremote_only: false\n',
+      'utf8',
+    );
+    const resExplicitOverride = compileCandidateBrief(ws, { refresh: true, home: fakeHome });
+    assert.equal(resExplicitOverride.brief.rate_floor.min_budget, 5000);
+    assert.equal(resExplicitOverride.brief.constraints.remote_only, false);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });

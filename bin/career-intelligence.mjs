@@ -3284,6 +3284,82 @@ function parseYamlStringArray(yamlText, keyName) {
   return [...new Set(results)];
 }
 
+function parseTimeHhMmToMinutes(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+export function evaluateActiveHoursWindow(activeHours, nowIso) {
+  if (!activeHours || activeHours.enabled !== true) {
+    return {
+      enabled: false,
+      ok: true,
+      start: activeHours?.start || null,
+      end: activeHours?.end || null,
+      timezone: activeHours?.timezone || 'UTC',
+      current_time: null,
+      reason: null,
+    };
+  }
+  const startMin = parseTimeHhMmToMinutes(activeHours.start);
+  const endMin = parseTimeHhMmToMinutes(activeHours.end);
+  const tz = String(activeHours.timezone || 'UTC').trim() || 'UTC';
+  if (startMin === null || endMin === null) {
+    return {
+      enabled: true,
+      ok: false,
+      start: activeHours.start || null,
+      end: activeHours.end || null,
+      timezone: tz,
+      current_time: null,
+      reason: `Invalid active_hours window (start="${activeHours.start}", end="${activeHours.end}"). Failing closed.`,
+    };
+  }
+  let currentHm;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(nowIso));
+    const hPart = parts.find(p => p.type === 'hour')?.value;
+    const mPart = parts.find(p => p.type === 'minute')?.value;
+    const h = Number(hPart) % 24;
+    const m = Number(mPart);
+    if (!Number.isInteger(h) || !Number.isInteger(m)) throw new Error('Could not format local hour/minute');
+    currentHm = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  } catch (err) {
+    return {
+      enabled: true,
+      ok: false,
+      start: activeHours.start,
+      end: activeHours.end,
+      timezone: tz,
+      current_time: null,
+      reason: `Invalid active_hours timezone "${tz}" (${err instanceof Error ? err.message : String(err)}). Failing closed.`,
+    };
+  }
+  const currentMin = parseTimeHhMmToMinutes(currentHm);
+  const inside = startMin <= endMin
+    ? (currentMin >= startMin && currentMin <= endMin)
+    : (currentMin >= startMin || currentMin <= endMin);
+  return {
+    enabled: true,
+    ok: inside,
+    start: activeHours.start,
+    end: activeHours.end,
+    timezone: tz,
+    current_time: currentHm,
+    reason: inside ? null : `Current time ${currentHm} (${tz}) is outside configured active_hours (${activeHours.start}-${activeHours.end} ${tz}). Submission BLOCKED.`,
+  };
+}
+
 function readPreSubmitGuardrails(root, sourceRoot, { home = os.homedir() } = {}) {
   const candidates = [
     path.join(path.resolve(root), 'config', 'guardrails.yaml'),
@@ -3298,6 +3374,12 @@ function readPreSubmitGuardrails(root, sourceRoot, { home = os.homedir() } = {})
     warmup_initial_cap: 5,
     warmup_stage_days: 3,
     max_per_platform: {},
+    active_hours: {
+      enabled: false,
+      start: null,
+      end: null,
+      timezone: 'UTC',
+    },
   };
   if (!guardFile) return settings;
 
@@ -3320,6 +3402,26 @@ function readPreSubmitGuardrails(root, sourceRoot, { home = os.homedir() } = {})
     if (mInit) settings.warmup_initial_cap = Number(mInit[1]);
     const mDays = wb.match(/^[ \t]+stage_days:[ \t]*(\d+)\b/m);
     if (mDays) settings.warmup_stage_days = Number(mDays[1]);
+  }
+
+  const activeHoursBlock = gText.match(/^[ \t]*active_hours:[ \t]*(?:#.*)?\r?\n((?:[ \t]+.*(?:\r?\n|$))*)/m);
+  if (activeHoursBlock) {
+    const ahb = activeHoursBlock[1];
+    const mAhEn = ahb.match(/^[ \t]+enabled:[ \t]*(true|false)\b/m);
+    const mStart = ahb.match(/^[ \t]+start:[ \t]*["']?([^"'\r\n#]+?)["']?(?:[ \t]*#.*)?$/m);
+    const mEnd = ahb.match(/^[ \t]+end:[ \t]*["']?([^"'\r\n#]+?)["']?(?:[ \t]*#.*)?$/m);
+    const mTz = ahb.match(/^[ \t]+timezone:[ \t]*["']?([^"'\r\n#]+?)["']?(?:[ \t]*#.*)?$/m);
+    const startVal = mStart ? mStart[1].trim() : null;
+    const endVal = mEnd ? mEnd[1].trim() : null;
+    const tzVal = mTz ? mTz[1].trim() : 'UTC';
+    // If enabled is explicitly provided, honor it; if omitted but start+end are configured, enforce them.
+    const enabledVal = mAhEn ? (mAhEn[1] === 'true') : Boolean(startVal && endVal);
+    settings.active_hours = {
+      enabled: enabledVal,
+      start: startVal,
+      end: endVal,
+      timezone: tzVal,
+    };
   }
 
   const platBlock = gText.match(/^[ \t]*max_per_platform:[ \t]*(?:#.*)?\r?\n((?:[ \t]+.*(?:\r?\n|$))*)/m);
@@ -3477,6 +3579,7 @@ export function evaluatePreSubmitGate(root, candidate = {}, {
 
   const todayCounted = todayApplied + todayUncertain;
   const violations = [];
+  const activeHoursCheck = evaluateActiveHoursWindow(guardrails.active_hours, nowIso);
   const checks = {
     daily_cap: {
       ok: todayCounted < effectiveCap,
@@ -3489,11 +3592,19 @@ export function evaluatePreSubmitGate(root, candidate = {}, {
       distinct_run_dates: runDates.size,
       dry_run: guardrails.dry_run,
     },
+    active_hours: activeHoursCheck,
     platform_cap: null,
     circuit_breaker: null,
     blacklist: null,
     deduplication: null,
   };
+
+  if (activeHoursCheck.enabled && !activeHoursCheck.ok) {
+    violations.push({
+      code: 'outside_active_hours',
+      message: activeHoursCheck.reason,
+    });
+  }
 
   if (todayCounted >= effectiveCap) {
     violations.push({

@@ -163,7 +163,7 @@ flowchart LR
 |---|---|
 | `veycraft init [--global] [--ide <auto\|all\|name>]` | تهيئة مساحة العمل (`~/.veycraft` أو محليًا) وربط مهارات المحررات المكتشفة وMCP بأمان |
 | `veycraft onboard [--non-interactive \| --stdin]` | معالج إعداد في 60 ثانية ينشئ ملفات `context/` وملخص `context/brief.json` (`< 400` توكن) |
-| `veycraft brief [--refresh] [--ensure-baseline-pdf] [--autopilot] [--json]` | بناء/قراءة ملخص المرشّح (`mtimeMs + sha256`)، كاش PDF الأساسي، وإعدادات Autopilot الاختيارية |
+| `veycraft brief [--refresh] [--ensure-baseline-pdf] [--json]` | بناء/قراءة ملخص المرشّح (`mtimeMs + sha256`)، كاش PDF الأساسي، وحدود تخصيص السيرة الذاتية |
 | `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` (`fill-many` في نداء واحد، `wait`، كشف `iframes`، وحماية برمجية لزر `Submit`) |
 | `veycraft feed-scan --all [--json]` | مسح خلاصات RSS/Atom/JSON (`حد أقصى 4` متزامنة، محمي من SSRF) ← `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | توليد سكربتات استخراج DOM أو تعبئة نماذج موحدة آمنة بلا أي إرسال تلقائي |
@@ -246,7 +246,7 @@ veycraft init --global --ide antigravity # ~/.gemini/antigravity/global_workflow
 
 ## التحديث والإزالة والتطوير
 
-التحديث أو إزالة أداة CLI **لا يحذف ولا يستبدل أبدًا** ملفاتك الخاصة في `context/` أو `logs/` أو `tracker/` أو `config/guardrails.yaml` أو `browser-profile/`.
+التحديث أو إزالة أداة CLI **لا يحذف ولا يستبدل أبدًا** ملفاتك الخاصة في `context/` أو `logs/` أو `tracker/` أو `config/guardrails.yaml` أو `workspace/.chrome-profile/` أو أي `browser-profile/` قديم.
 
 <div dir="ltr" align="left">
 

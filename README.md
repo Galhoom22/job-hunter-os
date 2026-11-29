@@ -141,7 +141,7 @@ Full catalogs: **[56-Skill Catalog](docs/SKILL_CATALOG.md)** · **[Chat &amp; Sl
 |---|---|
 | `veycraft init [--global] [--ide <auto\|all\|name>]` | Non-destructively scaffolds workspace (`~/.veycraft` or local) and links detected IDE skills/rules/MCP |
 | `veycraft onboard [--non-interactive \| --stdin]` | 60-second setup wizard creating verified `context/` files + `< 400`-token `context/brief.json` |
-| `veycraft brief [--refresh] [--ensure-baseline-pdf] [--autopilot] [--json]` | Compiles/reads cached zero-PII brief (`mtimeMs + sha256`), caches baseline PDF CV &amp; opt-in autopilot thresholds |
+| `veycraft brief [--refresh] [--ensure-baseline-pdf] [--json]` | Compiles/reads cached zero-PII brief (`mtimeMs + sha256`), caches baseline PDF CV &amp; CV strategy thresholds |
 | `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | Native `127.0.0.1` zero-dependency Chrome CDP engine (single-shot `fill-many`, `wait`, `iframes` &amp; programmatic `Submit` gate) |
 | `veycraft feed-scan --all [--json]` | Scans configured RSS/Atom/JSON feeds (`max 4` concurrent, SSRF-safe) → `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | Emits zero-interpolation DOM extraction or non-submitting batch-fill JS payloads |
@@ -209,7 +209,7 @@ Veycraft separates **deterministic CLI enforcement** from **agent workflow guard
 - **SSRF DNS-pinning (SEC-01) &amp; hardened parsers (SEC-03/SEC-04):** Every `feed-scan` fetch and redirect hop validates resolved IPs against private/loopback/link-local/CGNAT ranges with bounded `maxBytes` caps; ZIP/DOCX parsing and workspace paths fail closed.
 - **Prompt-injection &amp; honeypot defense:** External JDs and freelance listings are stripped of BiDi/invisible Unicode and quarantined as `UNTRUSTED_EXTERNAL_DATA`; hidden honeypot inputs are segregated and left strictly blank.
 - **Strict Git &amp; tarball privacy isolation:** `context/*` (except `*.example`), `logs/`, `logs/radar/`, `tracker/`, `*.pdf`, `browser-profile/`, `workspace/.chrome-profile/`, and `.env` are gitignored, blocked by `.git/hooks/pre-commit`, and excluded from npm tarballs (`npm run pack:check`).
-- **Unconditional human `APPROVE` gates:** `dry_run: true` by default; `batch-fill` never invokes `.submit()` or clicks Submit/Publish; every live submission, profile save, bid, or deploy requires fresh explicit `APPROVE` / `APPROVE PUBLISH` / `APPROVE <numbers>` (opt-in owner autopilot lives strictly in local gitignored `context/brief.json`).
+- **Unconditional human `APPROVE` gates:** `dry_run: true` by default; `batch-fill` never invokes `.submit()` or clicks Submit/Publish; autopilot automatic submission is disabled and out of scope; every live submission, profile save, bid, or deploy requires fresh explicit one-time human approval (`veycraft cdp approve-submit` or manual final browser click).
 
 ![Veycraft Reproducible Proof Card](assets/proof-card.svg)
 
@@ -217,7 +217,7 @@ Veycraft separates **deterministic CLI enforcement** from **agent workflow guard
 
 ## Upgrade, Uninstall &amp; Development
 
-Upgrades and CLI uninstalls **never delete or overwrite** your private `context/`, `logs/`, `tracker/`, `config/guardrails.yaml`, or `browser-profile/`.
+Upgrades and CLI uninstalls **never delete or overwrite** your private `context/`, `logs/`, `tracker/`, `config/guardrails.yaml`, `workspace/.chrome-profile/`, or any legacy `browser-profile/`.
 
 ```bash
 # Upgrade global CLI & refresh IDE playbooks safely

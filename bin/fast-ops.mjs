@@ -26,7 +26,6 @@ const STARTER_SCAFFOLD_RE = /\b(?:Jane Doe|John Doe|YOUR_NAME|YOUR_EMAIL|your-ha
 
 function isUntouchedStarterFile(absPath, content, resolvedRoot, home) {
   const txt = String(content || '');
-  if (TEMPLATE_PLACEHOLDER_RE.test(txt) || STARTER_SCAFFOLD_RE.test(txt)) return true;
   const exPath = `${absPath}.example`;
   if (fs.existsSync(exPath)) {
     try {
@@ -37,6 +36,12 @@ function isUntouchedStarterFile(absPath, content, resolvedRoot, home) {
       // Ignore unreadable .example comparison
     }
   }
+  // For preferences.yaml, leaving the optional disabled `notion:` section placeholders untouched
+  // must not discard customized salary, remote, or blacklist preferences.
+  const inspectTxt = path.basename(absPath).toLowerCase() === 'preferences.yaml'
+    ? txt.replace(/^[ \t]*notion:[ \t]*(?:#.*)?\r?\n(?:[ \t]+.*(?:\r?\n|$))*/im, '')
+    : txt;
+  if (TEMPLATE_PLACEHOLDER_RE.test(inspectTxt) || STARTER_SCAFFOLD_RE.test(inspectTxt)) return true;
   return false;
 }
 
@@ -51,7 +56,8 @@ const MAX_LOCAL_FEED_BYTES = 2 * 1024 * 1024; // 2 MB
 
 export function normalizeAutopilotConfig(raw) {
   const src = isObj(raw) ? raw : {};
-  const autoSubmit = src.auto_submit === true;
+  // Autopilot automatic final submission is permanently disabled (out of scope).
+  // Every final job submission requires explicit per-application human approval.
   const parseThreshold = (val, fallback) => {
     const n = Number(val);
     if (!Number.isFinite(n) || n < 0 || n > 10) return fallback;
@@ -63,7 +69,7 @@ export function normalizeAutopilotConfig(raw) {
     tailor = reuse;
   }
   return {
-    auto_submit: autoSubmit,
+    auto_submit: false,
     reuse_cv_threshold: reuse,
     tailor_cv_threshold: tailor,
   };
@@ -151,6 +157,91 @@ export function sanitizeUntrustedSnippet(raw, maxLen = 220) {
   return {
     text: cleaned.slice(0, maxLen),
     injection_flags: injectionFlags,
+  };
+}
+
+function parseOptionalYamlNumeric(raw) {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = String(raw).replace(/[$,_\s]/g, '').trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function parseOptionalYamlBool(raw) {
+  if (raw === null || raw === undefined) return null;
+  const norm = String(raw).trim().toLowerCase();
+  if (norm === 'true' || norm === 'yes') return true;
+  if (norm === 'false' || norm === 'no') return false;
+  return null;
+}
+
+export function extractPreferenceSettings(prefText = '', formText = '') {
+  const minSalaryRaw =
+    extractSimpleYamlScalar(prefText, 'min_salary')
+    ?? extractSimpleYamlScalar(prefText, 'min_budget')
+    ?? extractSimpleYamlScalar(prefText, 'salary_min_usd_month')
+    ?? extractSimpleYamlScalar(formText, 'min_salary')
+    ?? extractSimpleYamlScalar(formText, 'min_budget')
+    ?? extractSimpleYamlScalar(formText, 'salary_min_usd_month');
+  const minBudget = parseOptionalYamlNumeric(minSalaryRaw);
+
+  const minHourlyRaw =
+    extractSimpleYamlScalar(prefText, 'min_hourly_rate')
+    ?? extractSimpleYamlScalar(prefText, 'min_hourly')
+    ?? extractSimpleYamlScalar(prefText, 'hourly_rate_min');
+  const minHourly = parseOptionalYamlNumeric(minHourlyRaw);
+
+  const currency =
+    extractSimpleYamlScalar(prefText, 'currency')
+    || extractSimpleYamlScalar(formText, 'currency')
+    || 'USD';
+
+  const remoteOnlyScalar = extractSimpleYamlScalar(prefText, 'remote_only');
+  const workModeScalar = extractSimpleYamlScalar(prefText, 'work_mode');
+  const remoteOkScalar = extractSimpleYamlScalar(prefText, 'remote_ok');
+  const locations = extractSimpleYamlList(prefText, 'locations').slice(0, 8);
+  const hasNonRemoteLocations = locations.some(loc => !/^remote$/i.test(String(loc || '').trim()));
+
+  const remoteOnlyBool = parseOptionalYamlBool(remoteOnlyScalar);
+  const remoteOkBool = parseOptionalYamlBool(remoteOkScalar);
+
+  // Section 3.1: `remote_ok: true` means remote work is acceptable, NOT that the user only accepts
+  // remote jobs; preserve configured physical locations unless `remote_only: true` or remote-only work_mode is set.
+  let remoteOnly = true;
+  if (remoteOnlyBool !== null) {
+    remoteOnly = remoteOnlyBool;
+  } else if (workModeScalar) {
+    if (/\b(?:onsite|on-site|in-office|hybrid|flexible|any)\b/i.test(workModeScalar)) {
+      remoteOnly = false;
+    } else if (/\b(?:remote_only|remote-only|fully_remote|distributed_only)\b/i.test(workModeScalar)) {
+      remoteOnly = true;
+    } else if (/\b(?:remote|distributed)\b/i.test(workModeScalar)) {
+      remoteOnly = !hasNonRemoteLocations;
+    }
+  } else if (remoteOkBool !== null) {
+    remoteOnly = false;
+  } else if (hasNonRemoteLocations) {
+    remoteOnly = false;
+  }
+
+  const blacklist = [...new Set([
+    ...extractSimpleYamlList(prefText, 'blacklisted_companies'),
+    ...extractSimpleYamlList(prefText, 'blacklist_companies'),
+    ...extractSimpleYamlList(prefText, 'blacklisted_domains'),
+  ])].slice(0, 8);
+
+  const languages = extractSimpleYamlList(prefText, 'languages');
+  return {
+    currency,
+    min_budget: minBudget,
+    min_hourly: minHourly,
+    remote_only: remoteOnly,
+    ...(remoteOkBool !== null ? { remote_ok: remoteOkBool } : {}),
+    ...(workModeScalar ? { work_mode: workModeScalar.toLowerCase() } : {}),
+    ...(locations.length ? { locations } : {}),
+    blacklist,
+    languages,
   };
 }
 
@@ -417,15 +508,7 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
 
   const prefText = loaded['context/preferences.yaml'] || '';
   const formText = loaded['context/form-answers.yaml'] || '';
-  const minSalaryRaw = extractSimpleYamlScalar(prefText, 'min_salary') || extractSimpleYamlScalar(formText, 'min_salary') || extractSimpleYamlScalar(prefText, 'min_budget');
-  const minHourlyRaw = extractSimpleYamlScalar(prefText, 'min_hourly_rate') || extractSimpleYamlScalar(prefText, 'min_hourly');
-  const currency = extractSimpleYamlScalar(prefText, 'currency') || extractSimpleYamlScalar(formText, 'currency') || 'USD';
-  const remoteRaw = extractSimpleYamlScalar(prefText, 'work_mode') || extractSimpleYamlScalar(prefText, 'remote_only');
-  const blacklist = [
-    ...extractSimpleYamlList(prefText, 'blacklisted_companies'),
-    ...extractSimpleYamlList(prefText, 'blacklisted_domains'),
-  ].slice(0, 8);
-  const languages = extractSimpleYamlList(prefText, 'languages');
+  const prefs = extractPreferenceSettings(prefText, formText);
   const forbidden = Array.isArray(factsObj?.forbidden_skills)
     ? factsObj.forbidden_skills.filter(s => typeof s === 'string').slice(0, 8)
     : [];
@@ -437,14 +520,17 @@ export function compileCandidateBrief(root, { refresh = false, write = true, hom
     core_stack: extractSkills(factsObj, loaded['context/cv.md'], prefText),
     top_proofs: extractTopProofs(loaded['context/cv.md'], loaded['context/github-projects.md']),
     rate_floor: {
-      currency,
-      ...(minSalaryRaw && Number.isFinite(Number(minSalaryRaw)) ? { min_budget: Number(minSalaryRaw) } : {}),
-      ...(minHourlyRaw && Number.isFinite(Number(minHourlyRaw)) ? { min_hourly: Number(minHourlyRaw) } : {}),
+      currency: prefs.currency,
+      ...(prefs.min_budget !== null ? { min_budget: prefs.min_budget } : {}),
+      ...(prefs.min_hourly !== null ? { min_hourly: prefs.min_hourly } : {}),
     },
     constraints: {
-      remote_only: remoteRaw ? /remote|true/i.test(remoteRaw) : true,
-      languages: languages.length ? languages.slice(0, 4) : ['en'],
-      blacklist,
+      remote_only: prefs.remote_only,
+      ...(prefs.remote_ok !== undefined ? { remote_ok: prefs.remote_ok } : {}),
+      ...(prefs.work_mode ? { work_mode: prefs.work_mode } : {}),
+      ...(prefs.locations?.length ? { locations: prefs.locations } : {}),
+      languages: prefs.languages.length ? prefs.languages.slice(0, 4) : ['en'],
+      blacklist: prefs.blacklist,
     },
     verified_links: extractVerifiedLinks(loaded['context/profile.md'], loaded['context/cv.md']),
     forbidden_unverified_claims: forbidden,
@@ -1827,8 +1913,9 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
       else if (a === '--refresh') refresh = true;
       else if (a === '--no-write') write = false;
       else if (a === '--ensure-baseline-pdf') ensureBaselinePdf = true;
-      else if (a === '--autopilot') autopilotPatch.auto_submit = true;
-      else if (a === '--no-autopilot') autopilotPatch.auto_submit = false;
+      else if (a === '--autopilot') {
+        throw new Error('Option `--autopilot` (automatic final submission) has been removed. Every final job application submission requires explicit per-application human approval. Use `--reuse-cv-threshold` and `--tailor-cv-threshold` to configure non-submitting CV tailoring thresholds.');
+      } else if (a === '--no-autopilot') autopilotPatch.auto_submit = false;
       else if (a === '--reuse-cv-threshold') {
         const raw = args[++i];
         const n = raw !== undefined ? Number(raw) : NaN;
@@ -1857,8 +1944,8 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
         json: false,
         exitCode: 0,
         lines: [
-          'Usage: veycraft brief [--refresh] [--no-write] [--ensure-baseline-pdf] [--autopilot | --no-autopilot] [--reuse-cv-threshold <0..10>] [--tailor-cv-threshold <0..10>] [--json]',
-          'Compiles or reads cached context/brief.json (< 400 tokens, zero PII) with mtime+sha256 invalidation, optional auto-cached baseline PDF, and opt-in autopilot settings (default auto_submit: false).',
+          'Usage: veycraft brief [--refresh] [--no-write] [--ensure-baseline-pdf] [--reuse-cv-threshold <0..10>] [--tailor-cv-threshold <0..10>] [--json]',
+          'Compiles or reads cached context/brief.json (< 400 tokens, zero PII) with mtime+sha256 invalidation, optional auto-cached baseline PDF, and CV strategy thresholds (automatic submission is disabled; explicit human approval is always required).',
         ],
       };
     }
@@ -1879,7 +1966,7 @@ export async function runFastOpsCli(root, command, rawArgs = [], { home = os.hom
             `Candidate brief ready (${res.cached ? 'cache hit' : 'compiled'}): ${res.path}`,
             `Size: ${res.bytes} bytes (~${res.est_tokens} tokens) · Headline: ${res.brief.headline}`,
             `Core stack (${res.brief.core_stack.length}): ${res.brief.core_stack.join(', ') || 'none'}`,
-            `Autopilot: auto_submit=${ap.auto_submit} (reuse_cv >= ${ap.reuse_cv_threshold}, tailor_cv >= ${ap.tailor_cv_threshold})`,
+            `CV Strategy: reuse_cv >= ${ap.reuse_cv_threshold}, tailor_cv >= ${ap.tailor_cv_threshold} (auto_submit=false; explicit human approval required)`,
             ...(baselinePdf
               ? [baselinePdf.ok ? `Baseline PDF (${baselinePdf.cached ? 'cached' : 'generated'}): ${baselinePdf.pdf_path} (${baselinePdf.bytes} bytes)` : `Baseline PDF skipped: ${baselinePdf.reason}`]
               : []),

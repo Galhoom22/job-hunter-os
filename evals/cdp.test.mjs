@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -28,6 +30,8 @@ const {
   buildCdpHttpUrl,
   validateCdpWsUrl,
   validateNavigationUrl,
+  validateNavigationUrlAsync,
+  validateReadOnlyCdpEvalExpression,
   validateLocalUploadPath,
   resolveChromeProfileDir,
   buildCdpRequest,
@@ -38,6 +42,9 @@ const {
   computeHumanJitterMs,
   sleepHumanJitter,
   verifySubmissionReceipt,
+  createSubmitApprovalGrant,
+  verifyAndConsumeSubmitApproval,
+  computeFormStateSha256,
   parseCdpArgs,
   CdpClient,
   buildChromeLaunchArgs,
@@ -48,6 +55,8 @@ const {
   fillCdpSelector,
   dispatchTrustedMouseClick,
   isLikelyFinalSubmitTarget,
+  validateUploadTriggerTarget,
+  evaluateCdpSubmitGuard,
   parseFillManyInput,
   ensureCdpChrome,
   runCdpCli,
@@ -177,9 +186,12 @@ test('2. Strict 127.0.0.1 SSRF and URL safety validation blocks remote hosts, lo
     assert.throws(() => validateCdpWsUrl(badWs, 9222), /SSRF|Refusing|mismatch/i, `Expected rejection for ${badWs}`);
   }
 
-  // Navigation URL validation
+  // Navigation URL validation (blocks private/local/loopback/LAN/metadata by default)
   assert.equal(validateNavigationUrl('https://www.linkedin.com/jobs/'), 'https://www.linkedin.com/jobs/');
-  assert.equal(validateNavigationUrl('http://127.0.0.1:4310/'), 'http://127.0.0.1:4310/');
+  // Explicit local-only test mode allows strictly 127.0.0.1 on non-CDP ports
+  assert.equal(validateNavigationUrl('http://127.0.0.1:4310/', { allowLoopback: true }), 'http://127.0.0.1:4310/');
+  assert.throws(() => validateNavigationUrl('http://127.0.0.1:9222/json/list', { cdpPort: 9222, allowLoopback: true }), /SSRF/i);
+  assert.throws(() => validateNavigationUrl('http://192.168.1.50/admin', { allowLoopback: true }), /SSRF/i);
   for (const badNav of [
     'file:///etc/passwd',
     'javascript:alert(1)',
@@ -189,7 +201,14 @@ test('2. Strict 127.0.0.1 SSRF and URL safety validation blocks remote hosts, lo
     'http://169.254.169.254/latest/meta-data/',
     'http://metadata.google.internal/computeMetadata/v1/',
     'http://127.0.0.1:9222/json/list',
-    'http://localhost:9222/json/list',
+    'http://127.0.0.1:4310/',
+    'http://localhost:8080/',
+    'http://[::1]:8080/',
+    'http://10.0.0.5/internal',
+    'http://172.16.0.12/internal',
+    'http://192.168.1.1/router',
+    'http://service.internal/api',
+    'http://user:pass@boards.greenhouse.io/acme',
   ]) {
     assert.throws(() => validateNavigationUrl(badNav, { cdpPort: 9222 }), /Refusing|SSRF/i, `Expected rejection for ${badNav}`);
   }
@@ -311,7 +330,7 @@ test('6. End-to-end mock CDP runCdpCli executes status, open, snapshot, eval, cl
     };
 
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds') {
+      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds' || req.method === 'Fetch.enable' || req.method === 'Fetch.disable') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -326,6 +345,10 @@ test('6. End-to-end mock CDP runCdpCli executes status, open, snapshot, eval, cl
       }
       if (req.method === 'Runtime.evaluate') {
         const expr = String(req.params?.expression || '');
+        if (expr.includes('__cdpInspectClick') || expr.includes('clicked: true')) {
+          sock.receive({ id: req.id, result: { result: { type: 'object', value: { ok: true, clicked: true, selector: '#next-btn', tag: 'button', text: 'Next', url_before: 'https://www.linkedin.com/jobs/view/123/' } } } });
+          return;
+        }
         if (expr.includes('document.title') && expr.includes('window.location.href') && !expr.includes('MAX_CHARS')) {
           sock.receive({ id: req.id, result: { result: { type: 'object', value: { url: 'https://www.linkedin.com/jobs/view/123/', title: 'Senior Engineer | LinkedIn' } } } });
           return;
@@ -435,7 +458,7 @@ test('7. Packaging hygiene, .gitignore exclusions, CLI help wiring, and agent ru
 
     const rootHelp = spawnSync(process.execPath, [CLI_PATH, '--help'], { cwd: ws, encoding: 'utf8' });
     assert.equal(rootHelp.status, 0, rootHelp.stderr);
-    assert.match(rootHelp.stdout, /veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>/i);
+    assert.match(rootHelp.stdout, /veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload\|approve-submit\|migrate-profile>/i);
 
     const gitignore = fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8');
     assert.match(gitignore, /workspace\/\.chrome-profile\//);
@@ -651,13 +674,18 @@ test('10. cdp upload validates local PDF paths, sends DOM.setFileInputFiles, and
   }
 });
 
-test('11. cdp login closes stale CDP, spawns browser directly (no PowerShell wrapper), surfaces window, and prints fallbackCommand on timeout', async () => {
+test('11. cdp login preserves existing Chrome tabs by default, requires explicit --reset-browser to restart, and prints fallbackCommand on timeout', async () => {
   const wsDir = makeTempDir('veycraft-cdp-login-');
   try {
     const parsedDefault = parseCdpArgs(['login', '--json']);
     assert.equal(parsedDefault.error, null);
     assert.equal(parsedDefault.subcommand, 'login');
+    assert.equal(parsedDefault.resetBrowser, false);
     assert.deepEqual(parsedDefault.positionals, []);
+
+    const parsedReset = parseCdpArgs(['login', '--reset-browser', '--json']);
+    assert.equal(parsedReset.error, null);
+    assert.equal(parsedReset.resetBrowser, true);
 
     const parsedCustom = parseCdpArgs(['login', 'https://www.upwork.com/ab/account-security/login', '--port', '9225']);
     assert.equal(parsedCustom.error, null);
@@ -685,12 +713,95 @@ test('11. cdp login closes stale CDP, spawns browser directly (no PowerShell wra
     });
     assert.match(macFallback, /^"\/Applications\/Google Chrome\.app\/Contents\/MacOS\/Google Chrome"/);
 
-    // 1. Live flow: stale CDP running -> closed via Browser.close -> fresh direct spawn (NO powershell.exe) -> navigate & surfaceCdpWindow
-    let phase = 'stale'; // 'stale' -> 'closing' -> 'fresh'
+    // 1. Default `cdp login` while Chrome is ALREADY running -> NEVER calls Browser.close; opens a NEW tab & preserves existing tabs!
+    const existingTabs = [
+      {
+        id: 'TAB-EXISTING-JOB',
+        type: 'page',
+        title: 'Greenhouse Application In Progress',
+        url: 'https://boards.greenhouse.io/acme/jobs/1',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-EXISTING-JOB',
+      },
+    ];
+    let createdNewTab = false;
+    let browserClosed = false;
+    let spawnCalledInReuse = false;
+    const reuseHttp = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') {
+        return {
+          status: 200,
+          body: JSON.stringify({ Browser: 'Chrome/158.0.0.0', 'Protocol-Version': '1.3', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/LIVE' }),
+        };
+      }
+      if (endpointPath.startsWith('/json/new')) {
+        createdNewTab = true;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: 'TAB-LOGIN-NEW',
+            type: 'page',
+            title: 'about:blank',
+            url: 'about:blank',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-LOGIN-NEW',
+          }),
+        };
+      }
+      if (endpointPath === '/json/list') {
+        return { status: 200, body: JSON.stringify(existingTabs) };
+      }
+      throw new Error(`Unexpected path ${endpointPath}`);
+    };
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Browser.close') {
+        browserClosed = true;
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Browser.setWindowBounds') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Browser.getWindowForTarget') {
+        sock.receive({ id: req.id, result: { windowId: 77, bounds: { windowState: 'normal' } } });
+        return;
+      }
+      if (req.method === 'Page.navigate') {
+        sock.receive({ id: req.id, result: { frameId: 'F-LOGIN' } });
+        setTimeout(() => sock.receive({ method: 'Page.loadEventFired', params: { timestamp: 1 } }), 10);
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        sock.receive({
+          id: req.id,
+          result: { result: { type: 'object', value: { url: DEFAULT_LOGIN_URL, title: 'LinkedIn Login' } } },
+        });
+      }
+    };
+
+    const nonDestructiveRes = await runCdpCli(wsDir, ['login', '--json'], {
+      nodeVersion: '22.12.0',
+      platform: 'win32',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: reuseHttp,
+      detectBrowserImpl: () => 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      spawnImpl: () => { spawnCalledInReuse = true; return { unref() {} }; },
+      sleepImpl: async () => {},
+    });
+    assert.equal(nonDestructiveRes.exitCode, 0, JSON.stringify(nonDestructiveRes.data));
+    assert.equal(browserClosed, false, 'Normal `cdp login` must NEVER terminate existing Chrome');
+    assert.equal(spawnCalledInReuse, false, 'Normal `cdp login` must attach to running Chrome instead of respawning');
+    assert.equal(createdNewTab, true, 'Normal `cdp login` must open a new tab so existing tabs survive');
+    assert.equal(nonDestructiveRes.data.closed_stale, false);
+    assert.equal(nonDestructiveRes.data.reused_running_browser, true);
+    assert.equal(nonDestructiveRes.data.opened_new_tab, true);
+    assert.equal(nonDestructiveRes.data.target_id, 'TAB-LOGIN-NEW');
+
+    // 2. Explicit `--reset-browser` restarts Chrome cleanly directly (no PowerShell wrapper) and surfaces window
+    let phase = 'stale';
     let capturedSpawn = null;
     const cdpCalls = [];
-
-    const mockHttp = async ({ endpointPath }) => {
+    const resetHttp = async ({ endpointPath }) => {
       if (endpointPath === '/json/version') {
         if (phase === 'stale') {
           return {
@@ -767,15 +878,16 @@ test('11. cdp login closes stale CDP, spawns browser directly (no PowerShell wra
       }
     };
 
-    const res = await runCdpCli(wsDir, ['login', '--json'], {
+    const res = await runCdpCli(wsDir, ['login', '--reset-browser', '--json'], {
       nodeVersion: '22.12.0',
       platform: 'win32',
       WebSocketImpl: MockWebSocket,
       fetchImpl: () => {},
-      httpRequestImpl: mockHttp,
+      httpRequestImpl: resetHttp,
       detectBrowserImpl: () => 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
       spawnImpl: spawnMock,
       isPortAvailableImpl: async () => phase === 'closing',
+      sleepImpl: async () => {},
     });
     assert.equal(res.exitCode, 0, JSON.stringify(res.data));
     assert.equal(res.data.mode, 'login');
@@ -786,7 +898,6 @@ test('11. cdp login closes stale CDP, spawns browser directly (no PowerShell wra
     assert.equal(res.data.window_id, 77);
     assert.equal(res.data.bounds_applied, true);
 
-    // Must spawn detected Chrome directly — NEVER powershell.exe
     assert.ok(capturedSpawn, 'Expected direct browser spawn');
     assert.equal(capturedSpawn.binary, 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
     assert.notEqual(capturedSpawn.binary.toLowerCase(), 'powershell.exe');
@@ -809,7 +920,7 @@ test('11. cdp login closes stale CDP, spawns browser directly (no PowerShell wra
     assert.ok(cdpCalls.some(c => c.method === 'Page.bringToFront'));
     assert.equal(typeof surfaceCdpWindow, 'function');
 
-    // 2. Timeout case: returns graceful exitCode=1 with ready-to-copy OS-specific fallbackCommand
+    // 3. Timeout case: returns graceful exitCode=1 with ready-to-copy OS-specific fallbackCommand
     const timeoutHttp = async () => {
       const err = new Error('connect ECONNREFUSED');
       err.code = 'ECONNREFUSED';
@@ -1412,16 +1523,13 @@ test('15. Combobox/typeahead support (role="combobox" & --combobox) types via In
     assert.ok(insertedTexts.includes('Cairo'));
     assert.ok(mouseClicks.some(m => m.type === 'mousePressed' && m.x === 420 && m.y === 365));
 
-    // 2. Explicit --combobox with no visible option falls back to ArrowDown + Enter
+    // 2. SEC-P0-02: Explicit --combobox with no visible selectable option MUST fail closed (NEVER send blind Enter!)
     optionVisible = false;
     keyEvents.length = 0;
     const enterRes = await runCdpCli(wsDir, ['fill', '#skill-combo', 'TypeScript', '--combobox', '--json'], mockDeps);
-    assert.equal(enterRes.exitCode, 0, JSON.stringify(enterRes.data));
-    assert.equal(enterRes.data.combobox, true);
-    assert.equal(enterRes.data.method, 'cdp_combobox_enter');
-    assert.equal(enterRes.data.read_back_value, 'TypeScript');
-    assert.ok(keyEvents.some(k => k.key === 'ArrowDown' && k.type === 'rawKeyDown'));
-    assert.ok(keyEvents.some(k => k.key === 'Enter' && k.type === 'rawKeyDown'));
+    assert.equal(enterRes.exitCode, 1, JSON.stringify(enterRes.data));
+    assert.equal(enterRes.data.blocked_by, 'combobox_option_not_verified');
+    assert.equal(keyEvents.some(k => k.key === 'Enter'), false, 'Combobox without visible option must NEVER dispatch Enter');
   } finally {
     MockWebSocket.handler = null;
     fs.rmSync(wsDir, { recursive: true, force: true });
@@ -1789,16 +1897,50 @@ test('17. Step 5 Turbo CDP: non-launching status, single-session fill-many (--st
   }
 });
 
-test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dry_run/cooldown submits while allowing Next & Autopilot', async () => {
+test('18. P0.1 Submit Security Gate: precedence, one-time human approval binding, no autopilot bypass, receipt verification, cdp eval & circuit breaker', async () => {
   const wsDir = makeTempDir('veycraft-cdp-submit-gate-');
   try {
-    // 1. Classifier distinguishes step buttons vs final Submit buttons
+    // 1. Classifier precedence: explicit final-submit ALWAYS wins over Review/Continue; links & custom elements caught; intermediate steps allowed; ambiguous fail closed
     assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Next' }, '#next'), false);
     assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Continue to Review' }, 'button[type="submit"]'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Review' }, '#review-btn'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Continue' }, '#cont-btn'), false);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Save Draft' }, '#draft-btn'), false);
     assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Easy Apply' }, '.jobs-apply-button'), false);
-    assert.equal(isLikelyFinalSubmitTarget({ tag: 'a', type: '', text: 'Submit' }, 'a.apply'), false);
-    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Submit application' }, 'button[type="submit"]'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'a', type: '', text: 'Apply on company site' }, 'a.ext'), false);
+
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Submit Application' }, 'button[type="submit"]'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Review and Submit Application' }, '#review-submit'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Review and Submit' }, '#rev-sub'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Continue and Submit' }, '#cont-sub'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Send Application' }, '#send-app'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Apply Now' }, '#apply-now'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'a', type: '', text: 'Submit Application' }, 'a.apply'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'a', type: '', text: 'Submit' }, 'a.apply'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'div', role: 'button', text: 'Submit Application' }, 'div[role="button"]'), true);
     assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'إرسال الطلب' }, '#send-btn'), true);
+    // Ambiguous actions fail closed
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'submit', text: 'Proceed' }, '#proc'), true);
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Confirm', in_form: true }, '#conf'), true);
+
+    // 2. `cdp eval` read-only allowlist blocks form.submit(), .click(), and obfuscated bypasses
+    assert.equal(validateReadOnlyCdpEvalExpression('21 * 2').ok, true);
+    assert.equal(validateReadOnlyCdpEvalExpression('document.title').ok, true);
+    assert.equal(validateReadOnlyCdpEvalExpression('window.location.href').ok, true);
+    assert.equal(validateReadOnlyCdpEvalExpression("document.querySelector('#status').textContent").ok, true);
+    assert.equal(validateReadOnlyCdpEvalExpression("document.querySelectorAll('input').length").ok, true);
+    for (const unsafeExpr of [
+      'document.forms[0].submit()',
+      'form.submit()',
+      "document.querySelector('#submit_app').click()",
+      "document.forms[0]['sub'+'mit']()",
+      "fetch('/apply', { method: 'POST' })",
+      "window.location.href = 'https://evil.example'",
+      "(() => document.querySelector('button').click())()",
+      "Function('return document.forms[0].submit()')()",
+    ]) {
+      assert.equal(validateReadOnlyCdpEvalExpression(unsafeExpr).ok, false, `Expected cdp eval to reject: ${unsafeExpr}`);
+    }
 
     fs.mkdirSync(path.join(wsDir, 'config'), { recursive: true });
     fs.mkdirSync(path.join(wsDir, 'logs'), { recursive: true });
@@ -1823,6 +1965,10 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
     };
 
     let mouseClicks = 0;
+    let postSubmitMode = 'confirmed'; // 'confirmed' | 'uncertain'
+    let formFingerprint = 'first_name=text:Alex|resume=file:resume.pdf';
+    let lastEvalParams = null;
+
     MockWebSocket.handler = (sock, req) => {
       if (req.method === 'Runtime.enable') {
         sock.receive({ id: req.id, result: {} });
@@ -1834,6 +1980,7 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
         return;
       }
       if (req.method === 'Runtime.evaluate') {
+        lastEvalParams = req.params;
         const expr = String(req.params?.expression || '');
         if (expr.includes('__cdpInspectClick')) {
           const isNext = expr.includes('#next-step');
@@ -1848,8 +1995,18 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
                   selector: isNext ? '#next-step' : '#submit_app',
                   tag: 'button',
                   type: isNext ? 'button' : 'submit',
-                  text: isNext ? 'Next' : 'Submit application',
+                  text: isNext ? 'Next' : 'Review and Submit Application',
                   url_before: 'https://boards.greenhouse.io/acme/jobs/1',
+                  page_title: 'Senior Full-Stack Engineer — Acme',
+                  heading_text: 'Senior Full-Stack Engineer',
+                  form_state_fingerprint: formFingerprint,
+                  form_controls_count: 2,
+                  uploaded_files: [{ field: 'Resume/CV', required: true, files: ['resume.pdf'], status: 'attached' }],
+                  review_answers: [
+                    { label: 'First Name', kind: 'text', value: 'Alex', required: true },
+                    { label: 'Resume/CV', kind: 'file', value: 'Attached: resume.pdf', required: true },
+                  ],
+                  in_form: true,
                   has_coords: true,
                   x: 300,
                   y: 500,
@@ -1859,7 +2016,35 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
           });
           return;
         }
-        sock.receive({ id: req.id, result: { result: { type: 'string', value: 'https://boards.greenhouse.io/acme/jobs/1/confirmation' } } });
+        if (expr.includes('__cdpPostSubmitReceipt')) {
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: postSubmitMode === 'confirmed'
+                  ? {
+                      __cdpPostSubmitReceipt: true,
+                      url: 'https://boards.greenhouse.io/acme/jobs/1/confirmation',
+                      title: 'Application Submitted',
+                      text: 'Thank you for applying! Your application was sent.',
+                      modal_closed: true,
+                      submit_still_visible: false,
+                    }
+                  : {
+                      __cdpPostSubmitReceipt: true,
+                      url: 'https://boards.greenhouse.io/acme/jobs/1',
+                      title: 'Greenhouse Submit',
+                      text: 'Please wait while we process your request...',
+                      modal_closed: false,
+                      submit_still_visible: true,
+                    },
+              },
+            },
+          });
+          return;
+        }
+        sock.receive({ id: req.id, result: { result: { type: 'string', value: 'https://boards.greenhouse.io/acme/jobs/1' } } });
       }
     };
 
@@ -1872,43 +2057,158 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
       sleepImpl: async () => {},
     };
 
-    // Case A: dry_run: true blocks even when --confirm-submit is passed!
+    // Case A: cdp eval blocks form.submit() and click() without calling CDP; allowed read-only uses throwOnSideEffect=true
+    const evalSubmitBlocked = await runCdpCli(wsDir, ['eval', 'document.forms[0].submit()', '--json'], deps);
+    assert.equal(evalSubmitBlocked.exitCode, 1);
+    assert.equal(evalSubmitBlocked.data.blocked_by, 'eval_read_only_violation');
+    const evalClickBlocked = await runCdpCli(wsDir, ['eval', "document.querySelector('#submit_app').click()", '--json'], deps);
+    assert.equal(evalClickBlocked.exitCode, 1);
+    assert.equal(evalClickBlocked.data.blocked_by, 'eval_read_only_violation');
+    const evalSafe = await runCdpCli(wsDir, ['eval', 'document.title', '--json'], deps);
+    assert.equal(evalSafe.exitCode, 0);
+    assert.equal(lastEvalParams?.throwOnSideEffect, true, 'cdp eval must pass throwOnSideEffect: true to V8');
+
+    // Case B: dry_run: true blocks even with valid approval token!
     fs.writeFileSync(path.join(wsDir, 'config', 'guardrails.yaml'), 'dry_run: true\nmax_applications_per_day: 10\nmax_per_platform:\n  greenhouse: 3\n', 'utf8');
-    const dryBlocked = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--json'], deps);
+    const initialFormHash = computeFormStateSha256(formFingerprint);
+    const dryGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'gh-1',
+      company: 'Acme',
+      jobTitle: 'Senior Full-Stack Engineer',
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      targetText: 'Review and Submit Application',
+      formStateSha256: initialFormHash,
+    });
+    const dryBlocked = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', dryGrant.approval_token, '--json'], deps);
     assert.equal(dryBlocked.exitCode, 1);
     assert.equal(dryBlocked.data.blocked_by, 'dry_run');
-    assert.equal(mouseClicks, 0, 'Zero mouse clicks may fire when blocked by dry_run');
+    assert.equal(mouseClicks, 0);
 
     // Step button (#next-step) is STILL allowed under dry_run: true
     const nextOk = await runCdpCli(wsDir, ['click', '#next-step', '--json'], deps);
     assert.equal(nextOk.exitCode, 0);
     assert.equal(mouseClicks, 1);
 
-    // Case B: dry_run: false, WITHOUT --confirm-submit and WITHOUT autopilot -> BLOCKED!
+    // Case C: dry_run: false — flag alone (--confirm-submit) AND autopilot.auto_submit: true in brief.json are BOTH REJECTED!
     mouseClicks = 0;
     fs.writeFileSync(path.join(wsDir, 'config', 'guardrails.yaml'), 'dry_run: false\nmax_applications_per_day: 10\nmax_per_platform:\n  greenhouse: 3\n', 'utf8');
-    const unconfirmed = await runCdpCli(wsDir, ['click', '#submit_app', '--json'], deps);
-    assert.equal(unconfirmed.exitCode, 1);
-    assert.equal(unconfirmed.data.blocked_by, 'missing_confirm_submit');
+    fs.writeFileSync(path.join(wsDir, 'context', 'brief.json'), JSON.stringify({ autopilot: { auto_submit: true } }), 'utf8');
+    const flagOnlyBlocked = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--json'], deps);
+    assert.equal(flagOnlyBlocked.exitCode, 1);
+    assert.equal(flagOnlyBlocked.data.blocked_by, 'missing_human_approval');
+    assert.equal(mouseClicks, 0, 'Neither --confirm-submit alone nor brief.json autopilot.auto_submit may click Submit');
+
+    // Case D: `cdp approve-submit` refuses non-interactive terminal, cancels on wrong phrase, displays LIVE human review, and issues one-time bound token on exact phrase
+    const nonTtyRes = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'gh-1', '--company', 'Acme',
+      '--url', 'https://boards.greenhouse.io/acme/jobs/1', '--selector', '#submit_app', '--json',
+    ], { ...deps, stdinStream: { isTTY: false }, stdoutStream: { isTTY: false } });
+    assert.equal(nonTtyRes.exitCode, 1);
+    assert.equal(nonTtyRes.data.blocked_by, 'non_interactive_terminal');
+
+    const cancelledRes = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'gh-1', '--company', 'Acme',
+      '--url', 'https://boards.greenhouse.io/acme/jobs/1', '--selector', '#submit_app', '--json',
+    ], { ...deps, interactivePromptImpl: async () => 'no' });
+    assert.equal(cancelledRes.exitCode, 1);
+    assert.equal(cancelledRes.data.blocked_by, 'approval_cancelled');
+
+    const formHash = computeFormStateSha256(formFingerprint);
+    let capturedPromptText = '';
+    let capturedReview = null;
+    const approvedRes = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'gh-1', '--company', 'Acme',
+      '--job-title', 'Senior Full-Stack Engineer', '--cv-file', 'logs/resumes/resume.pdf',
+      '--url', 'https://boards.greenhouse.io/acme/jobs/1', '--selector', '#submit_app',
+      '--target-text', 'Review and Submit Application', '--form-hash', formHash, '--json',
+    ], {
+      ...deps,
+      interactivePromptImpl: async ({ expectedPhrase, promptText, review }) => {
+        capturedPromptText = promptText;
+        capturedReview = review;
+        return expectedPhrase;
+      },
+    });
+    assert.equal(approvedRes.exitCode, 0, JSON.stringify(approvedRes.data));
+    assert.match(capturedPromptText, /WARNING: FINAL JOB APPLICATION SUBMISSION/i);
+    assert.match(capturedPromptText, /Company:\s+Acme/);
+    assert.match(capturedPromptText, /Job Title:\s+Senior Full-Stack Engineer/);
+    assert.match(capturedPromptText, /Destination URL:\s+https:\/\/boards\.greenhouse\.io\/acme\/jobs\/1/);
+    assert.match(capturedPromptText, /CV File:\s+resume\.pdf/);
+    assert.match(capturedPromptText, /First Name:\s+Alex/);
+    assert.equal(capturedReview?.form_state_sha256, formHash);
+    const oneTimeToken = approvedRes.data.approval_token;
+    assert.ok(oneTimeToken.startsWith('vca_'));
+
+    // Mutating form state after approval invalidates approval!
+    formFingerprint = 'first_name=text:TAMPERED|resume=file:resume.pdf';
+    const tamperedRes = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', oneTimeToken, '--json'], deps);
+    assert.equal(tamperedRes.exitCode, 1);
+    assert.equal(tamperedRes.data.blocked_by, 'approval_form_state_changed');
     assert.equal(mouseClicks, 0);
 
-    // Case C: dry_run: false WITH --confirm-submit -> ALLOWED + writes receipt to logs/submissions/!
-    const confirmed = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--json'], deps);
+    // Restore verified form state -> ALLOWED, receipt verified, AND token consumed so reuse FAILS!
+    formFingerprint = 'first_name=text:Alex|resume=file:resume.pdf';
+    postSubmitMode = 'confirmed';
+    const confirmed = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', oneTimeToken, '--json'], deps);
     assert.equal(confirmed.exitCode, 0, JSON.stringify(confirmed.data));
     assert.equal(mouseClicks, 1);
-    assert.equal(confirmed.data.authorization, 'confirm_submit');
+    assert.equal(confirmed.data.submitted, true);
+    assert.equal(confirmed.data.receipt_verified, true);
+    assert.equal(confirmed.data.authorization, 'human_approval_token');
     assert.ok(confirmed.data.submission_receipt?.startsWith('logs/submissions/'));
     assert.ok(fs.existsSync(path.join(wsDir, confirmed.data.submission_receipt)));
 
-    // Case D: Opt-in autopilot.auto_submit: true in context/brief.json -> ALLOWED without --confirm-submit!
-    mouseClicks = 0;
-    fs.writeFileSync(path.join(wsDir, 'context', 'brief.json'), JSON.stringify({ autopilot: { auto_submit: true } }), 'utf8');
-    const autoOk = await runCdpCli(wsDir, ['click', '#submit_app', '--json'], deps);
-    assert.equal(autoOk.exitCode, 0, JSON.stringify(autoOk.data));
-    assert.equal(autoOk.data.authorization, 'autopilot');
+    // Reusing the same approval token MUST fail (one-time use)
+    const reuseRes = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', oneTimeToken, '--json'], deps);
+    assert.equal(reuseRes.exitCode, 1);
+    assert.equal(reuseRes.data.blocked_by, 'approval_already_used');
     assert.equal(mouseClicks, 1);
 
-    // Case E: Tripped 24h circuit-breaker blocks BOTH `cdp open` and `cdp click` even in Autopilot!
+    // Case E: Approval for Job A cannot authorize Job B (different URL)
+    const jobAGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'gh-other',
+      company: 'OtherCo',
+      jobTitle: 'Backend Engineer',
+      url: 'https://boards.greenhouse.io/otherco/jobs/999',
+      selector: '#submit_app',
+      formStateSha256: formHash,
+    });
+    const wrongJobRes = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', jobAGrant.approval_token, '--json'], deps);
+    assert.equal(wrongJobRes.exitCode, 1);
+    assert.equal(wrongJobRes.data.blocked_by, 'approval_url_mismatch');
+
+    // Case F: Uncertain post-submit receipt -> NOT marked successful, retry_allowed: false, AND retry with same token BLOCKED!
+    mouseClicks = 0;
+    postSubmitMode = 'uncertain';
+    const uncGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'gh-1-unc',
+      company: 'Acme',
+      jobTitle: 'Senior Full-Stack Engineer',
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: formHash,
+    });
+    const uncRes = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', uncGrant.approval_token, '--json'], deps);
+    assert.equal(uncRes.exitCode, 1);
+    assert.equal(uncRes.data.ok, false);
+    assert.equal(uncRes.data.submitted, false);
+    assert.equal(uncRes.data.submission_uncertain, true);
+    assert.equal(uncRes.data.receipt_verified, false);
+    assert.equal(uncRes.data.retry_allowed, false);
+    assert.equal(uncRes.data.do_not_retry, true);
+    assert.equal(mouseClicks, 1);
+
+    // Attempting retry with same token after uncertain result MUST fail (zero duplicate submission!)
+    const retryUnc = await runCdpCli(wsDir, ['click', '#submit_app', '--approval-token', uncGrant.approval_token, '--json'], deps);
+    assert.equal(retryUnc.exitCode, 1);
+    assert.equal(retryUnc.data.blocked_by, 'approval_already_used');
+    assert.equal(mouseClicks, 1);
+
+    // Case G: Tripped 24h circuit-breaker blocks open, snapshot, eval, click, fill, fill-many, wait, AND upload!
+    const dummyPdf = path.join(wsDir, 'resume.pdf');
+    fs.writeFileSync(dummyPdf, '%PDF-1.4\n%%EOF\n', 'utf8');
     const futureIso = new Date(Date.now() + 3600_000).toISOString();
     fs.writeFileSync(
       path.join(wsDir, 'logs', 'circuit-breaker.json'),
@@ -1916,14 +2216,790 @@ test('18. Step 6 Programmatic Submit & Circuit-Breaker Gate blocks unapproved/dr
       'utf8',
     );
     mouseClicks = 0;
-    const cbOpen = await runCdpCli(wsDir, ['open', 'https://boards.greenhouse.io/acme/jobs/2', '--json'], deps);
-    assert.equal(cbOpen.exitCode, 1);
-    assert.equal(cbOpen.data.blocked_by, 'circuit_breaker');
-
-    const cbClick = await runCdpCli(wsDir, ['click', '#next-step', '--json'], deps);
-    assert.equal(cbClick.exitCode, 1);
-    assert.equal(cbClick.data.blocked_by, 'circuit_breaker');
+    for (const cmdArgs of [
+      ['open', 'https://boards.greenhouse.io/acme/jobs/2', '--json'],
+      ['snapshot', '--json'],
+      ['eval', 'document.title', '--json'],
+      ['click', '#next-step', '--json'],
+      ['fill', '#first_name', 'Alex', '--json'],
+      ['fill-many', '{"#first_name":"Alex"}', '--json'],
+      ['wait', '--selector', '#done', '--timeout', '500', '--json'],
+      ['upload', '#resume', dummyPdf, '--json'],
+    ]) {
+      const r = await runCdpCli(wsDir, cmdArgs, { ...deps, cwd: wsDir });
+      assert.equal(r.exitCode, 1, `Expected circuit breaker to block cdp ${cmdArgs[0]}`);
+      assert.equal(r.data.blocked_by, 'circuit_breaker', `Expected circuit_breaker for cdp ${cmdArgs[0]}`);
+    }
     assert.equal(mouseClicks, 0);
+
+    // DNS rebinding check in validateNavigationUrlAsync rejects public hostname resolving to private IP
+    await assert.rejects(
+      () => validateNavigationUrlAsync('https://rebind.example/apply', {
+        lookupImpl: async () => [{ address: '10.0.0.1', family: 4 }],
+      }),
+      /SSRF guard/i,
+    );
+  } finally {
+    MockWebSocket.handler = null;
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('19. P0.3 Canonical Chrome profile unification preserves legacy data, detects conflicts, and blocks active-lock migration', async () => {
+  const { inspectChromeProfileState, migrateLegacyChromeProfile, resolveCanonicalChromeProfileDir } = await import(
+    pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href
+  );
+  const wsDir = makeTempDir('veycraft-profile-mig-');
+  try {
+    // Canonical path matches across core-ops and cdp-ops
+    assert.equal(resolveCanonicalChromeProfileDir(wsDir), resolveChromeProfileDir(wsDir));
+    assert.equal(inspectChromeProfileState(wsDir).status, 'empty');
+
+    // Legacy profile only: detected clearly, refuses migration while lock exists, migrates non-destructively when unlocked
+    const legacyDir = path.join(wsDir, 'browser-profile');
+    fs.mkdirSync(path.join(legacyDir, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'Default', 'Preferences'), '{"legacy":true}\n', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'SingletonLock'), 'locked', 'utf8');
+
+    const legacyState = inspectChromeProfileState(wsDir);
+    assert.equal(legacyState.status, 'legacy_only');
+    assert.equal(legacyState.migration_recommended, true);
+    assert.equal(legacyState.conflict, false);
+
+    const blockedByLock = migrateLegacyChromeProfile(wsDir);
+    assert.equal(blockedByLock.ok, false);
+    assert.equal(blockedByLock.blocked_by, 'chrome_running_or_locked');
+
+    fs.rmSync(path.join(legacyDir, 'SingletonLock'));
+    const blockedByCdp = await runCdpCli(wsDir, ['migrate-profile', '--json'], {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: async () => ({ status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0' }) }),
+    });
+    assert.equal(blockedByCdp.exitCode, 1);
+    assert.equal(blockedByCdp.data.blocked_by, 'chrome_running_or_locked');
+
+    const migrated = await runCdpCli(wsDir, ['migrate-profile', '--json'], {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: async () => { const e = new Error('ECONNREFUSED'); e.code = 'ECONNREFUSED'; throw e; },
+    });
+    assert.equal(migrated.exitCode, 0, JSON.stringify(migrated.data));
+    assert.equal(migrated.data.migrated, true);
+    assert.equal(migrated.data.preserved_legacy, true);
+    assert.ok(fs.existsSync(path.join(wsDir, 'workspace', '.chrome-profile', 'Default', 'Preferences')));
+    assert.ok(fs.existsSync(path.join(legacyDir, 'Default', 'Preferences')), 'Legacy profile must NEVER be deleted automatically');
+
+    // Conflict detection: both profiles now have user data -> refuses overwrite/merge and preserves both
+    fs.writeFileSync(path.join(wsDir, 'workspace', '.chrome-profile', 'Default', 'Preferences'), '{"canonical":true}\n', 'utf8');
+    const conflictState = inspectChromeProfileState(wsDir);
+    assert.equal(conflictState.status, 'conflict_both_populated');
+    assert.equal(conflictState.conflict, true);
+
+    const conflictMig = migrateLegacyChromeProfile(wsDir);
+    assert.equal(conflictMig.ok, false);
+    assert.equal(conflictMig.blocked_by, 'profile_conflict');
+    assert.match(fs.readFileSync(path.join(wsDir, 'workspace', '.chrome-profile', 'Default', 'Preferences'), 'utf8'), /canonical/);
+    assert.match(fs.readFileSync(path.join(legacyDir, 'Default', 'Preferences'), 'utf8'), /legacy/);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submission gate, upload/fill bypass blocks, SSRF redirect block, live review UX, form tamper & non-destructive login)', async (t) => {
+  const { detectHeadlessBrowser } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
+  const chromeBin = detectHeadlessBrowser();
+  if (!chromeBin) {
+    t.skip('No local Chrome/Chromium/Edge binary available on this machine.');
+    return;
+  }
+
+  const getFreePort = () => new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+  });
+
+  const wsDir = makeTempDir('veycraft-real-chrome-');
+  let mockServer = null;
+  let cdpPort = null;
+  try {
+    fs.mkdirSync(path.join(wsDir, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'logs', 'applications-log.json'), '[]\n', 'utf8');
+    fs.writeFileSync(
+      path.join(wsDir, 'config', 'guardrails.yaml'),
+      'dry_run: false\napproval_mode: approve_before_submit\nmax_applications_per_day: 10\nactive_hours:\n  enabled: false\n',
+      'utf8',
+    );
+    const cvPath = path.join(wsDir, 'alex-cv.pdf');
+    fs.writeFileSync(cvPath, '%PDF-1.4\n% mock cv\n%%EOF\n', 'utf8');
+
+    let submitCount = 0;
+    const mockHtml = `<!doctype html>
+<html><head><title>Senior Backend Engineer — MockCo</title></head>
+<body>
+  <h1>Senior Backend Engineer</h1>
+  <form id="app-form" action="/submitted" method="GET">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" name="full_name" type="text" required />
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required />
+    <label for="notes">Cover Note</label>
+    <textarea id="notes" name="notes"></textarea>
+    <label for="country">Country</label>
+    <select id="country" name="country"><option value="US">United States</option><option value="EG">Egypt</option></select>
+    <label for="city_combo">City</label>
+    <input id="city_combo" name="city_combo" role="combobox" type="text" />
+    <label for="resume_file">Resume PDF</label>
+    <input id="resume_file" name="resume_file" type="file" required />
+    <a id="link_submit" href="#" role="button" onclick="document.getElementById('app-form').submit(); return false;">Submit Application</a>
+    <div id="div_submit" role="button" onclick="document.getElementById('app-form').submit()">Submit Application</div>
+    <button id="review_btn" type="button" onclick="document.getElementById('stage').textContent='Reviewing'">Review</button>
+    <button id="submit_app" type="submit">Review and Submit Application</button>
+  </form>
+  <div id="stage">Draft</div>
+</body></html>`;
+    const confirmedHtml = `<!doctype html>
+<html><head><title>Application Confirmation</title></head>
+<body><h1>Thank you for applying!</h1><p>Your application was sent successfully.</p></body></html>`;
+    const loginHtml = `<!doctype html>
+<html><head><title>Mock Sign In</title></head><body><h1>Sign In</h1></body></html>`;
+
+    mockServer = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      if (urlPath === '/redirect-ssrf') {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (urlPath === '/submitted') {
+        submitCount++;
+        res.end(confirmedHtml);
+      } else if (urlPath === '/login') {
+        res.end(loginHtml);
+      } else {
+        res.end(mockHtml);
+      }
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const appPort = mockServer.address().port;
+    const formUrl = `http://127.0.0.1:${appPort}/apply`;
+    const loginUrl = `http://127.0.0.1:${appPort}/login`;
+    const ssrfRedirectUrl = `http://127.0.0.1:${appPort}/redirect-ssrf`;
+    cdpPort = await getFreePort();
+
+    const liveOpts = {
+      source: REPO_ROOT,
+      cwd: wsDir,
+      allowLoopbackNav: true,
+      sleepImpl: (ms) => new Promise(r => setTimeout(r, Math.min(ms, 350))),
+    };
+
+    // 1. Open mock form in REAL local Chrome with isolated workspace/.chrome-profile/
+    const openRes = await runCdpCli(wsDir, ['open', formUrl, '--port', String(cdpPort), '--json'], liveOpts);
+    assert.equal(openRes.exitCode, 0, JSON.stringify(openRes.data));
+    const formTargetId = openRes.data.target_id;
+    assert.ok(openRes.data.profile_dir.endsWith(path.join('workspace', '.chrome-profile')));
+    assert.equal(openRes.data.redirect_interception_active, true, 'Real Chrome navigation must activate CDP Fetch redirect interception');
+
+    // 2. Upload real PDF + fill text, email, textarea, select & verify intermediate Review click works
+    const uploadOk = await runCdpCli(wsDir, ['upload', '#resume_file', cvPath, '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(uploadOk.exitCode, 0, JSON.stringify(uploadOk.data));
+    assert.equal(uploadOk.data.uploaded, true);
+
+    const fillRes = await runCdpCli(wsDir, ['fill-many', '--stdin', '--port', String(cdpPort), '--target', formTargetId, '--json'], {
+      ...liveOpts,
+      stdinText: JSON.stringify({
+        '#full_name': 'Alex Morgan',
+        '#email': 'alex@example.test',
+        '#notes': 'Built resilient systems',
+        '#country': 'Egypt',
+      }),
+    });
+    assert.equal(fillRes.exitCode, 0, JSON.stringify(fillRes.data));
+    assert.equal(fillRes.data.filled_count, 4);
+
+    const reviewRes = await runCdpCli(wsDir, ['click', '#review_btn', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(reviewRes.exitCode, 0, JSON.stringify(reviewRes.data));
+    const stageEval = await runCdpCli(wsDir, ['eval', "document.querySelector('#stage').textContent", '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(stageEval.exitCode, 0);
+    assert.equal(stageEval.data.result, 'Reviewing');
+
+    // 3. REAL CHROME RED-TEAM: Verify EVERY bypass vector is BLOCKED with submitCount === 0!
+    // 3a. `cdp eval` submit bypass blocked
+    const evalBypass = await runCdpCli(wsDir, ['eval', 'document.forms[0].submit()', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(evalBypass.exitCode, 1);
+    assert.equal(evalBypass.data.blocked_by, 'eval_read_only_violation');
+
+    // 3b. Flag-only `--confirm-submit` blocked
+    const flagBypass = await runCdpCli(wsDir, ['click', '#submit_app', '--confirm-submit', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(flagBypass.exitCode, 1);
+    assert.equal(flagBypass.data.blocked_by, 'missing_human_approval');
+
+    // 3c. SEC-P0-01: `cdp upload --trigger "#submit_app"` AND `cdp upload "#submit_app" cvPath` BOTH BLOCKED!
+    const uploadTriggerBypass = await runCdpCli(wsDir, ['upload', '--trigger', '#submit_app', cvPath, '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(uploadTriggerBypass.exitCode, 1);
+    assert.equal(uploadTriggerBypass.data.blocked_by, 'upload_trigger_submit_blocked');
+
+    const uploadFallbackBypass = await runCdpCli(wsDir, ['upload', '#submit_app', cvPath, '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(uploadFallbackBypass.exitCode, 1);
+    assert.equal(uploadFallbackBypass.data.blocked_by, 'upload_trigger_submit_blocked');
+
+    // 3d. SEC-P0-02: `cdp fill` on <a role="button">, <div role="button">, and `--combobox` with no listbox ALL BLOCKED!
+    const fillLinkBypass = await runCdpCli(wsDir, ['fill', '#link_submit', 'x', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(fillLinkBypass.exitCode, 1);
+    assert.equal(fillLinkBypass.data.blocked_by, 'non_editable_target');
+
+    const fillDivBypass = await runCdpCli(wsDir, ['fill', '#div_submit', 'x', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(fillDivBypass.exitCode, 1);
+    assert.equal(fillDivBypass.data.blocked_by, 'non_editable_target');
+
+    const fillComboBypass = await runCdpCli(wsDir, ['fill', '#city_combo', 'Cairo', '--combobox', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(fillComboBypass.exitCode, 1);
+    assert.equal(fillComboBypass.data.blocked_by, 'combobox_option_not_verified');
+
+    assert.equal(submitCount, 0, 'Real Chrome form must NEVER be submitted by any unapproved bypass pathway');
+
+    // 3e. SEC-P0-08: Real Chrome HTTP 302 redirect to AWS metadata (169.254.169.254) is BLOCKED by CDP Fetch guard!
+    const ssrfRes = await runCdpCli(wsDir, ['open', ssrfRedirectUrl, '--new-tab', '--port', String(cdpPort), '--json'], liveOpts);
+    assert.equal(ssrfRes.exitCode, 1, `Expected SSRF redirect to be blocked: ${JSON.stringify(ssrfRes.data)}`);
+    assert.equal(ssrfRes.data.blocked_by, 'ssrf_redirect_blocked');
+
+    // 4. `cdp login` opens a NEW tab in REAL running Chrome without closing the active application tab!
+    const loginRes = await runCdpCli(wsDir, ['login', loginUrl, '--port', String(cdpPort), '--json'], liveOpts);
+    assert.equal(loginRes.exitCode, 0, JSON.stringify(loginRes.data));
+    assert.equal(loginRes.data.closed_stale, false);
+    assert.equal(loginRes.data.reused_running_browser, true);
+    assert.notEqual(loginRes.data.target_id, formTargetId);
+
+    const statusAfterLogin = await runCdpCli(wsDir, ['status', '--port', String(cdpPort), '--json'], liveOpts);
+    assert.equal(statusAfterLogin.exitCode, 0);
+    assert.ok(statusAfterLogin.data.tabs.some(tab => tab.id === formTargetId), 'Original application tab must survive `cdp login` in real Chrome');
+
+    // 5. Section 4 + SEC-P0-03: `approve-submit` inspects REAL live Chrome tab, displays complete human review, binds mandatory SHA-256 form hash!
+    let livePromptText = '';
+    const appr = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'mock-1', '--company', 'MockCo',
+      '--cv-file', cvPath, '--url', formUrl, '--selector', '#submit_app',
+      '--port', String(cdpPort), '--target', formTargetId, '--json',
+    ], {
+      ...liveOpts,
+      interactivePromptImpl: async ({ expectedPhrase, promptText }) => {
+        livePromptText = promptText;
+        return expectedPhrase;
+      },
+    });
+    assert.equal(appr.exitCode, 0, JSON.stringify(appr.data));
+    assert.match(livePromptText, /WARNING: FINAL JOB APPLICATION SUBMISSION/i);
+    assert.match(livePromptText, /Company:\s+MockCo/);
+    assert.match(livePromptText, /Job Title:\s+Senior Backend Engineer/);
+    assert.match(livePromptText, /CV File:\s+alex-cv\.pdf/);
+    assert.match(livePromptText, /Uploaded Docs:.*ATTACHED \(alex-cv\.pdf\)/i);
+    assert.match(livePromptText, /Full Name:\s+Alex Morgan/);
+    assert.match(livePromptText, /Email:\s+alex@example\.test/);
+    assert.match(appr.data.form_state_sha256 || '', /^[0-9a-f]{64}$/);
+
+    // 6. Tampering with live form AFTER approval invalidates approval token in REAL Chrome!
+    const tamperFill = await runCdpCli(wsDir, ['fill', '#full_name', 'Tampered Name', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(tamperFill.exitCode, 0);
+    const tamperedClick = await runCdpCli(wsDir, [
+      'click', '#submit_app', '--approval-token', appr.data.approval_token,
+      '--port', String(cdpPort), '--target', formTargetId, '--json',
+    ], liveOpts);
+    assert.equal(tamperedClick.exitCode, 1);
+    assert.equal(tamperedClick.data.blocked_by, 'approval_form_state_changed');
+    assert.equal(submitCount, 0);
+
+    // Restore original value -> real click succeeds -> verified receipt -> reuse blocked!
+    const restoreFill = await runCdpCli(wsDir, ['fill', '#full_name', 'Alex Morgan', '--port', String(cdpPort), '--target', formTargetId, '--json'], liveOpts);
+    assert.equal(restoreFill.exitCode, 0);
+    const submitRes = await runCdpCli(wsDir, [
+      'click', '#submit_app', '--approval-token', appr.data.approval_token,
+      '--port', String(cdpPort), '--target', formTargetId, '--json',
+    ], liveOpts);
+    assert.equal(submitRes.exitCode, 0, JSON.stringify(submitRes.data));
+    assert.equal(submitRes.data.submitted, true);
+    assert.equal(submitRes.data.receipt_verified, true);
+    assert.equal(submitCount, 1);
+
+    // Reusing the same approval token must fail
+    const reuseRes = verifyAndConsumeSubmitApproval(wsDir, {
+      approvalToken: appr.data.approval_token,
+      url: formUrl,
+      selector: '#submit_app',
+      formStateSha256: appr.data.form_state_sha256,
+    });
+    assert.equal(reuseRes.ok, false);
+    assert.equal(reuseRes.blocked_by, 'approval_already_used');
+  } finally {
+    if (cdpPort) {
+      await closeCdpBrowser({ root: wsDir, port: cdpPort, portExplicit: true, timeoutMs: 4000 }).catch(() => {});
+    }
+    if (mockServer) {
+      await new Promise((resolve) => mockServer.close(resolve)).catch(() => {});
+    }
+    // Brief wait on Windows for Chrome to release file handles before temp cleanup
+    await new Promise(r => setTimeout(r, 300));
+    try { fs.rmSync(wsDir, { recursive: true, force: true }); } catch { /* ignore Windows lingering handle */ }
+  }
+});
+
+test('21. P0 Security Remediation Round 2 Red-Team Suite: SEC-P0-01..06, SEC-P0-08 redirects, Approval UX fail-closed & cdp login fallback/conflict reporting', async () => {
+  const wsDir = makeTempDir('veycraft-p0-round2-');
+  try {
+    fs.mkdirSync(path.join(wsDir, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'context'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'logs', 'applications-log.json'), '[]\n', 'utf8');
+    const dummyPdf = path.join(wsDir, 'cv.pdf');
+    fs.writeFileSync(dummyPdf, '%PDF-1.4\n%%EOF\n', 'utf8');
+
+    // --- SEC-P0-04: Classifier text/ARIA conflicts, SPA actions outside <form>, dead regex fix & intermediate preservation ---
+    assert.equal(
+      isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Submit Application', aria_label: 'cancel submit', in_form: false }, '#sneaky'),
+      true,
+      'Contradictory aria-label="cancel submit" must NEVER suppress visible text="Submit Application"',
+    );
+    assert.equal(isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: 'Cancel submission' }, '#cancel'), false);
+    for (const spaLabel of [
+      'Finish & Apply',
+      'Confirm & Send',
+      'Review & Confirm',
+      'Continue and Finish',
+      'Apply for this job',
+      'Confirm',
+      'Proceed',
+    ]) {
+      assert.equal(
+        isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: spaLabel, in_form: false }, '#cta'),
+        true,
+        `SPA action outside <form> must be classified as final/ambiguous submit: "${spaLabel}"`,
+      );
+    }
+    for (const safeStep of ['Review', 'Next', 'Continue', 'Continue to Review', 'Save Draft', 'Back', 'Easy Apply']) {
+      assert.equal(
+        isLikelyFinalSubmitTarget({ tag: 'button', type: 'button', text: safeStep, in_form: true }, '#step'),
+        false,
+        `Genuine intermediate step must remain allowed: "${safeStep}"`,
+      );
+    }
+
+    // --- SEC-P0-01: Upload trigger validation rejects submit-like, ambiguous, and non-upload triggers ---
+    assert.equal(validateUploadTriggerTarget({ ok: true, tag: 'button', type: 'submit', text: 'Submit Application' }, '#submit_app').blocked_by, 'upload_trigger_submit_blocked');
+    assert.equal(validateUploadTriggerTarget({ ok: true, tag: 'button', type: 'button', text: 'Proceed' }, '#ambig').blocked_by, 'upload_trigger_submit_blocked');
+    assert.equal(validateUploadTriggerTarget({ ok: true, tag: 'button', type: 'button', text: 'Open Settings' }, '#settings').blocked_by, 'upload_trigger_not_allowed');
+    assert.equal(validateUploadTriggerTarget({ ok: true, tag: 'button', type: 'button', text: 'Upload Resume' }, '#upload-cv').ok, true);
+    assert.equal(validateUploadTriggerTarget({ ok: true, tag: 'input', type: 'file', text: '' }, '#file-in').ok, true);
+
+    // --- SEC-P0-03: Mandatory form_state_sha256 (missing/null/expired/tampered/reused all fail closed) ---
+    assert.throws(
+      () => createSubmitApprovalGrant(wsDir, {
+        jobId: 'j-1', company: 'Acme', url: 'https://boards.greenhouse.io/acme/jobs/1', selector: '#submit_app',
+      }),
+      /form_state_sha256/i,
+      'createSubmitApprovalGrant MUST reject missing formStateSha256',
+    );
+    const validHash = computeFormStateSha256('name=text:Alex|resume=file:1:cv.pdf|bio=contenteditable:Senior');
+    const expGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'j-exp',
+      company: 'Acme',
+      jobTitle: 'Backend Engineer',
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: validHash,
+      ttlSeconds: 60,
+    }, { nowMs: Date.now() - 120_000 });
+    const expiredCheck = verifyAndConsumeSubmitApproval(wsDir, {
+      approvalToken: expGrant.approval_token,
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: validHash,
+    });
+    assert.equal(expiredCheck.ok, false);
+    assert.equal(expiredCheck.blocked_by, 'approval_expired');
+
+    const freshGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'j-null',
+      company: 'Acme',
+      jobTitle: 'Backend Engineer',
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: validHash,
+    });
+    const nullHashCheck = verifyAndConsumeSubmitApproval(wsDir, {
+      approvalToken: freshGrant.approval_token,
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: null,
+    });
+    assert.equal(nullHashCheck.ok, false);
+    assert.equal(nullHashCheck.blocked_by, 'missing_live_form_hash');
+
+    // --- SEC-P0-05: Receipt verification rejects OTP screens, submit_still_visible, validation failures, and empty modal-closed pages ---
+    const otpReceipt = verifySubmissionReceipt('Please enter your confirmation code sent to your email', {
+      modalClosed: true,
+      url: 'https://boards.greenhouse.io/acme/jobs/1/verify',
+      submitStillVisible: false,
+    });
+    assert.equal(otpReceipt.confirmed, false);
+    assert.equal(otpReceipt.outcome_class, 'verification_gate');
+
+    const stillVisibleErr = verifySubmissionReceipt('Please fix the errors below: Email is required', {
+      modalClosed: true,
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      submitStillVisible: true,
+      validationErrors: ['Email is required'],
+    });
+    assert.equal(stillVisibleErr.confirmed, false);
+    assert.equal(stillVisibleErr.status, 'submission_failed');
+    assert.equal(stillVisibleErr.outcome_class, 'confirmed_failure');
+
+    const stillVisibleUncertain = verifySubmissionReceipt('Application confirmation id #12345', {
+      modalClosed: true,
+      url: 'https://boards.greenhouse.io/acme/jobs/1/confirmation',
+      submitStillVisible: true,
+    });
+    assert.equal(stillVisibleUncertain.confirmed, false);
+    assert.equal(stillVisibleUncertain.outcome_class, 'uncertain');
+
+    const vanishedOnly = verifySubmissionReceipt('Browse more open positions at Acme', {
+      modalClosed: true,
+      url: 'https://boards.greenhouse.io/acme/jobs',
+      submitStillVisible: false,
+    });
+    assert.equal(vanishedOnly.confirmed, false);
+    assert.equal(vanishedOnly.outcome_class, 'uncertain');
+
+    const trueSuccess = verifySubmissionReceipt('Thank you for applying! Application confirmation number APP-9921', {
+      modalClosed: true,
+      url: 'https://boards.greenhouse.io/acme/jobs/1/confirmation',
+      submitStillVisible: false,
+    });
+    assert.equal(trueSuccess.confirmed, true);
+    assert.equal(trueSuccess.status, 'submitted');
+    assert.equal(trueSuccess.outcome_class, 'confirmed_success');
+
+    // --- SEC-P0-06: evaluateCdpSubmitGuard ALWAYS fails closed on missing/invalid guardrails, employer blacklist, and duplicate job_id ---
+    const noGuardDir = makeTempDir('veycraft-noguard-');
+    try {
+      const noGuardGrant = createSubmitApprovalGrant(noGuardDir, {
+        jobId: 'j-ng',
+        company: 'Acme',
+        url: 'https://boards.greenhouse.io/acme/jobs/1',
+        selector: '#submit_app',
+        formStateSha256: validHash,
+      });
+      const resMissing = evaluateCdpSubmitGuard(noGuardDir, {
+        targetInfo: { url_before: 'https://boards.greenhouse.io/acme/jobs/1', text: 'Submit', form_state_fingerprint: 'name=text:Alex|resume=file:1:cv.pdf|bio=contenteditable:Senior' },
+        selector: '#submit_app',
+        approvalToken: noGuardGrant.approval_token,
+      });
+      assert.equal(resMissing.ok, false);
+      assert.equal(resMissing.blocked_by, 'missing_guardrails_config');
+
+      fs.mkdirSync(path.join(noGuardDir, 'config'), { recursive: true });
+      fs.writeFileSync(path.join(noGuardDir, 'config', 'guardrails.yaml'), 'invalid_yaml_without_dry_run: true\n', 'utf8');
+      const resInvalid = evaluateCdpSubmitGuard(noGuardDir, {
+        targetInfo: { url_before: 'https://boards.greenhouse.io/acme/jobs/1', text: 'Submit', form_state_fingerprint: 'name=text:Alex|resume=file:1:cv.pdf|bio=contenteditable:Senior' },
+        selector: '#submit_app',
+        approvalToken: noGuardGrant.approval_token,
+      });
+      assert.equal(resInvalid.ok, false);
+      assert.equal(resInvalid.blocked_by, 'invalid_guardrails_config');
+    } finally {
+      fs.rmSync(noGuardDir, { recursive: true, force: true });
+    }
+
+    fs.writeFileSync(path.join(wsDir, 'config', 'guardrails.yaml'), 'dry_run: false\nmax_applications_per_day: 10\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'context', 'preferences.yaml'), 'blacklisted_companies:\n  - EvilRecruiter Corp\n', 'utf8');
+    const blGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'j-bl',
+      company: 'EvilRecruiter Corp',
+      jobTitle: 'Engineer',
+      url: 'https://boards.greenhouse.io/evil/jobs/1',
+      selector: '#submit_app',
+      formStateSha256: validHash,
+    });
+    const blBlocked = evaluateCdpSubmitGuard(wsDir, {
+      targetInfo: { url_before: 'https://boards.greenhouse.io/evil/jobs/1', text: 'Submit', form_state_fingerprint: 'name=text:Alex|resume=file:1:cv.pdf|bio=contenteditable:Senior' },
+      selector: '#submit_app',
+      approvalToken: blGrant.approval_token,
+    });
+    assert.equal(blBlocked.ok, false);
+    assert.equal(blBlocked.blocked_by, 'blacklisted_employer');
+
+    fs.writeFileSync(
+      path.join(wsDir, 'logs', 'applications-log.json'),
+      JSON.stringify([{
+        job_id: 'dup-job-77',
+        company: 'GoodCo',
+        role: 'Backend Engineer',
+        platform: 'greenhouse',
+        url: 'https://boards.greenhouse.io/goodco/jobs/other-url',
+        status: 'applied',
+        applied_at: new Date().toISOString(),
+      }], null, 2),
+      'utf8',
+    );
+    const dupGrant = createSubmitApprovalGrant(wsDir, {
+      jobId: 'dup-job-77',
+      company: 'GoodCo',
+      jobTitle: 'Backend Engineer',
+      url: 'https://boards.greenhouse.io/goodco/jobs/77',
+      selector: '#submit_app',
+      formStateSha256: validHash,
+    });
+    const dupBlocked = evaluateCdpSubmitGuard(wsDir, {
+      targetInfo: { url_before: 'https://boards.greenhouse.io/goodco/jobs/77', text: 'Submit', form_state_fingerprint: 'name=text:Alex|resume=file:1:cv.pdf|bio=contenteditable:Senior' },
+      selector: '#submit_app',
+      approvalToken: dupGrant.approval_token,
+    });
+    assert.equal(dupBlocked.ok, false);
+    assert.equal(dupBlocked.blocked_by, 'duplicate_job_id');
+
+    // --- Section 4 Approval UX fail-closed checks: live URL mismatch, missing fingerprint, missing required CV, CV mismatch ---
+    let liveInspectPayload = null;
+    const mockHttpAppr = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0' }) };
+      if (endpointPath === '/json/list') {
+        return {
+          status: 200,
+          body: JSON.stringify([{
+            id: 'TAB-APPR',
+            type: 'page',
+            title: 'Apply',
+            url: 'https://boards.greenhouse.io/goodco/jobs/77',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-APPR',
+          }]),
+        };
+      }
+      throw new Error(`Unexpected ${endpointPath}`);
+    };
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Runtime.enable') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        sock.receive({ id: req.id, result: { result: { type: 'object', value: liveInspectPayload } } });
+      }
+    };
+    const apprDeps = {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttpAppr,
+      interactivePromptImpl: async ({ expectedPhrase }) => expectedPhrase,
+    };
+
+    // 4a. Unverifiable empty form fingerprint -> REFUSED
+    liveInspectPayload = {
+      ok: true,
+      __cdpInspectClick: true,
+      selector: '#submit_app',
+      tag: 'button',
+      type: 'submit',
+      text: 'Submit Application',
+      url_before: 'https://boards.greenhouse.io/goodco/jobs/77',
+      page_title: 'Backend Engineer',
+      heading_text: 'Backend Engineer',
+      form_state_fingerprint: '',
+      uploaded_files: [],
+      review_answers: [],
+    };
+    const noFpAppr = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'j-1', '--company', 'GoodCo',
+      '--url', 'https://boards.greenhouse.io/goodco/jobs/77', '--selector', '#submit_app', '--json',
+    ], apprDeps);
+    assert.equal(noFpAppr.exitCode, 1);
+    assert.equal(noFpAppr.data.blocked_by, 'unverifiable_form_state');
+
+    // 4b. Live URL differs from requested URL -> REFUSED
+    liveInspectPayload = {
+      ...liveInspectPayload,
+      url_before: 'https://boards.greenhouse.io/otherco/jobs/999',
+      form_state_fingerprint: 'name=text:Alex',
+      review_answers: [{ label: 'Name', kind: 'text', value: 'Alex' }],
+    };
+    const badUrlAppr = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'j-1', '--company', 'GoodCo',
+      '--url', 'https://boards.greenhouse.io/goodco/jobs/77', '--selector', '#submit_app', '--json',
+    ], apprDeps);
+    assert.equal(badUrlAppr.exitCode, 1);
+    assert.equal(badUrlAppr.data.blocked_by, 'approval_live_url_mismatch');
+
+    // 4c. Required file upload empty -> REFUSED
+    liveInspectPayload = {
+      ...liveInspectPayload,
+      url_before: 'https://boards.greenhouse.io/goodco/jobs/77',
+      uploaded_files: [{ field: 'Resume', required: true, files: [], status: 'empty' }],
+    };
+    const missingCvAppr = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'j-1', '--company', 'GoodCo',
+      '--url', 'https://boards.greenhouse.io/goodco/jobs/77', '--selector', '#submit_app', '--json',
+    ], apprDeps);
+    assert.equal(missingCvAppr.exitCode, 1);
+    assert.equal(missingCvAppr.data.blocked_by, 'missing_uploaded_document');
+
+    // 4d. Declared --cv-file mismatches attached live CV -> REFUSED
+    liveInspectPayload = {
+      ...liveInspectPayload,
+      uploaded_files: [{ field: 'Resume', required: true, files: ['wrong-cv.pdf'], status: 'attached' }],
+    };
+    const mismatchCvAppr = await runCdpCli(wsDir, [
+      'approve-submit', '--job-id', 'j-1', '--company', 'GoodCo',
+      '--cv-file', 'logs/resumes/expected-cv.pdf',
+      '--url', 'https://boards.greenhouse.io/goodco/jobs/77', '--selector', '#submit_app', '--json',
+    ], apprDeps);
+    assert.equal(mismatchCvAppr.exitCode, 1);
+    assert.equal(mismatchCvAppr.data.blocked_by, 'cv_file_mismatch');
+
+    // --- SEC-P0-08: Mock CDP Fetch.requestPaused blocks redirects to metadata, RFC1918, localhost CDP & IPv6 loopback ---
+    for (const badRedirect of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.1/internal',
+      'http://localhost:9222/json/list',
+      'http://[::1]/secret',
+    ]) {
+      let failedReqId = null;
+      const mockHttpSsrf = async ({ endpointPath }) => {
+        if (endpointPath === '/json/version') return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0' }) };
+        if (endpointPath === '/json/list') {
+          return {
+            status: 200,
+            body: JSON.stringify([{
+              id: 'TAB-SSRF',
+              type: 'page',
+              title: 'Blank',
+              url: 'about:blank',
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-SSRF',
+            }]),
+          };
+        }
+        throw new Error(`Unexpected ${endpointPath}`);
+      };
+      MockWebSocket.handler = (sock, req) => {
+        if (req.method === 'Page.enable' || req.method === 'Runtime.enable' || req.method === 'Fetch.enable' || req.method === 'Fetch.disable') {
+          sock.receive({ id: req.id, result: {} });
+          return;
+        }
+        if (req.method === 'Fetch.failRequest') {
+          failedReqId = req.params?.requestId;
+          sock.receive({ id: req.id, result: {} });
+          return;
+        }
+        if (req.method === 'Fetch.continueRequest') {
+          sock.receive({ id: req.id, result: {} });
+          return;
+        }
+        if (req.method === 'Page.navigate') {
+          if (req.params?.url === 'about:blank') {
+            sock.receive({ id: req.id, result: { frameId: 'F1' } });
+            return;
+          }
+          sock.receive({
+            method: 'Fetch.requestPaused',
+            params: {
+              requestId: 'REQ-REDIR-1',
+              redirectedRequestId: 'REQ-ORIG-1',
+              resourceType: 'Document',
+              request: { url: badRedirect },
+            },
+          });
+          setTimeout(() => {
+            sock.receive({ id: req.id, result: { frameId: 'F1', errorText: 'net::ERR_BLOCKED_BY_CLIENT' } });
+          }, 15);
+          return;
+        }
+        sock.receive({ id: req.id, result: {} });
+      };
+      const redirRes = await runCdpCli(wsDir, ['open', 'https://public.example/apply', '--json'], {
+        nodeVersion: '22.12.0',
+        WebSocketImpl: MockWebSocket,
+        fetchImpl: () => {},
+        httpRequestImpl: mockHttpSsrf,
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        sleepImpl: async () => {},
+      });
+      assert.equal(redirRes.exitCode, 1, `Expected redirect to ${badRedirect} to fail`);
+      assert.equal(redirRes.data.blocked_by, 'ssrf_redirect_blocked');
+      assert.equal(failedReqId, 'REQ-REDIR-1');
+    }
+
+    // --- Section 3.5: `cdp login` detects running Chrome on auto-fallback port 9223 and reports profile conflicts ---
+    fs.mkdirSync(path.join(wsDir, 'workspace', '.chrome-profile', 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'workspace', '.chrome-profile', 'Default', 'Preferences'), '{"canonical":true}', 'utf8');
+    fs.mkdirSync(path.join(wsDir, 'browser-profile', 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'browser-profile', 'Default', 'Preferences'), '{"legacy":true}', 'utf8');
+
+    let createdNewTabOnPort = null;
+    const mockHttpFallback = async ({ port, endpointPath }) => {
+      if (port === 9223) {
+        if (endpointPath === '/json/version') return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0' }) };
+        if (endpointPath.startsWith('/json/new')) {
+          createdNewTabOnPort = port;
+          return {
+            status: 200,
+            body: JSON.stringify({
+              id: 'TAB-NEW-9223',
+              type: 'page',
+              title: 'Sign In',
+              url: 'about:blank',
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/TAB-NEW-9223',
+            }),
+          };
+        }
+        if (endpointPath === '/json/list') {
+          return {
+            status: 200,
+            body: JSON.stringify([{
+              id: 'TAB-EXISTING-9223',
+              type: 'page',
+              title: 'Existing Tab',
+              url: 'https://boards.greenhouse.io/acme/jobs/1',
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/page/TAB-EXISTING-9223',
+            }]),
+          };
+        }
+      }
+      const e = new Error('ECONNREFUSED');
+      e.code = 'ECONNREFUSED';
+      throw e;
+    };
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Page.navigate') {
+        sock.receive({ id: req.id, result: { frameId: 'F1' } });
+        setTimeout(() => sock.receive({ method: 'Page.loadEventFired', params: {} }), 5);
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        sock.receive({ id: req.id, result: { result: { type: 'object', value: { url: 'https://www.linkedin.com/login', title: 'LinkedIn Login' } } } });
+        return;
+      }
+      sock.receive({ id: req.id, result: {} });
+    };
+    const loginFallback = await runCdpCli(wsDir, ['login', 'https://www.linkedin.com/login', '--json'], {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttpFallback,
+      lookupImpl: async () => [{ address: '13.107.42.14', family: 4 }],
+      sleepImpl: async () => {},
+    });
+    assert.equal(loginFallback.exitCode, 0, JSON.stringify(loginFallback.data));
+    assert.equal(loginFallback.data.port, 9223, 'cdp login must auto-detect running Chrome on fallback port 9223');
+    assert.equal(loginFallback.data.reused_running_browser, true);
+    assert.equal(createdNewTabOnPort, 9223);
+    assert.equal(loginFallback.data.profile_state?.status, 'conflict_both_populated');
+    assert.equal(loginFallback.data.profile_state?.conflict, true);
   } finally {
     MockWebSocket.handler = null;
     fs.rmSync(wsDir, { recursive: true, force: true });

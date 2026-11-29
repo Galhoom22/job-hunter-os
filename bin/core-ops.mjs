@@ -414,36 +414,300 @@ export function readSkillByName(name, { root, source, home = os.homedir(), secti
   };
 }
 
-export function isGitPreCommitHookActive(root) {
-  const gitDir = path.join(root, '.git');
+export const CANONICAL_CHROME_PROFILE_REL = 'workspace/.chrome-profile';
+export const LEGACY_CHROME_PROFILE_REL = 'browser-profile';
+export const CHROME_LOCK_FILE_NAMES = Object.freeze([
+  'SingletonLock',
+  'SingletonCookie',
+  'SingletonSocket',
+  'lockfile',
+  'DevToolsActivePort',
+]);
+const IGNORED_PROFILE_ENTRIES = new Set([...CHROME_LOCK_FILE_NAMES, '.DS_Store', 'Thumbs.db']);
+
+export function resolveCanonicalChromeProfileDir(root, { home = os.homedir() } = {}) {
+  const resolvedRoot = path.resolve(root);
+  const canonicalDir = path.join(resolvedRoot, 'workspace', '.chrome-profile');
+  refuseSymlinkBase(canonicalDir, resolvedRoot, home);
+  return canonicalDir;
+}
+
+export function resolveLegacyChromeProfileDir(root, { home = os.homedir() } = {}) {
+  const resolvedRoot = path.resolve(root);
+  const legacyDir = path.join(resolvedRoot, 'browser-profile');
+  refuseSymlinkBase(legacyDir, resolvedRoot, home);
+  return legacyDir;
+}
+
+function listChromeProfileLocks(dirPath) {
+  if (!fs.existsSync(dirPath)) return [];
+  const found = [];
+  for (const name of CHROME_LOCK_FILE_NAMES) {
+    try {
+      fs.lstatSync(path.join(dirPath, name));
+      found.push(name);
+    } catch { /* not present */ }
+  }
+  return found;
+}
+
+function dirHasMeaningfulProfileData(dirPath) {
+  if (!fs.existsSync(dirPath)) return false;
   try {
-    if (!fs.existsSync(gitDir) || !fs.lstatSync(gitDir).isDirectory()) return false;
-    const hookFile = path.join(gitDir, 'hooks', 'pre-commit');
-    if (!fs.existsSync(hookFile) || fs.lstatSync(hookFile).isSymbolicLink()) return false;
-    return fs.lstatSync(hookFile).isFile();
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    const entries = fs.readdirSync(dirPath);
+    return entries.some(name => !IGNORED_PROFILE_ENTRIES.has(name));
   } catch {
     return false;
   }
 }
 
-export function installGitPreCommitHook(root, home = os.homedir()) {
-  const gitDir = path.join(root, '.git');
-  try {
-    if (!fs.existsSync(gitDir) || !fs.lstatSync(gitDir).isDirectory()) return false;
-  } catch {
-    return false;
+export function inspectChromeProfileState(root, { home = os.homedir() } = {}) {
+  const resolvedRoot = path.resolve(root);
+  const canonicalDir = resolveCanonicalChromeProfileDir(resolvedRoot, { home });
+  const legacyDir = resolveLegacyChromeProfileDir(resolvedRoot, { home });
+
+  const canonicalExists = fs.existsSync(canonicalDir);
+  const legacyExists = fs.existsSync(legacyDir);
+  const canonicalHasData = dirHasMeaningfulProfileData(canonicalDir);
+  const legacyHasData = dirHasMeaningfulProfileData(legacyDir);
+  const canonicalLocks = listChromeProfileLocks(canonicalDir);
+  const legacyLocks = listChromeProfileLocks(legacyDir);
+
+  let status = 'empty';
+  let warning = null;
+  let guidance = null;
+  if (canonicalHasData && legacyHasData) {
+    status = 'conflict_both_populated';
+    warning = `Both canonical profile (${CANONICAL_CHROME_PROFILE_REL}/) and legacy profile (${LEGACY_CHROME_PROFILE_REL}/) contain browser data. Neither profile was deleted or overwritten.`;
+    guidance = `Close Chrome, back up or choose one profile manually, or keep using ${CANONICAL_CHROME_PROFILE_REL}/ (legacy ${LEGACY_CHROME_PROFILE_REL}/ is preserved untouched).`;
+  } else if (legacyHasData && !canonicalHasData) {
+    status = 'legacy_only';
+    warning = `Legacy browser profile data detected at ${LEGACY_CHROME_PROFILE_REL}/ while canonical ${CANONICAL_CHROME_PROFILE_REL}/ has no user data yet.`;
+    guidance = 'Close all Chrome windows and run `veycraft cdp migrate-profile` to copy your legacy profile into workspace/.chrome-profile/ safely (legacy browser-profile/ is preserved).';
+  } else if (canonicalExists || canonicalHasData) {
+    status = 'canonical_ready';
   }
-  const hookFile = path.join(gitDir, 'hooks', 'pre-commit');
-  const marker = '# veycraft pre-commit pii shield';
-  const legacyMarker = '# job-hunter-os pre-commit pii shield';
-  if (fs.existsSync(hookFile)) {
-    try {
-      const existing = fs.readFileSync(hookFile, 'utf8');
-      if (!existing.includes(marker) && !existing.includes(legacyMarker)) return true;
-    } catch {
-      return false;
+
+  return {
+    canonical_dir: canonicalDir,
+    legacy_dir: legacyDir,
+    canonical_rel: CANONICAL_CHROME_PROFILE_REL,
+    legacy_rel: LEGACY_CHROME_PROFILE_REL,
+    canonical_exists: canonicalExists,
+    canonical_has_data: canonicalHasData,
+    canonical_locks: canonicalLocks,
+    legacy_exists: legacyExists,
+    legacy_has_data: legacyHasData,
+    legacy_locks: legacyLocks,
+    active_locks: [...canonicalLocks.map(f => `${CANONICAL_CHROME_PROFILE_REL}/${f}`), ...legacyLocks.map(f => `${LEGACY_CHROME_PROFILE_REL}/${f}`)],
+    status,
+    conflict: status === 'conflict_both_populated',
+    migration_recommended: status === 'legacy_only',
+    warning,
+    guidance,
+  };
+}
+
+export function migrateLegacyChromeProfile(root, { home = os.homedir(), cdpRunning = false } = {}) {
+  const state = inspectChromeProfileState(root, { home });
+  if (cdpRunning || state.active_locks.length > 0) {
+    return {
+      ok: false,
+      migrated: false,
+      blocked_by: 'chrome_running_or_locked',
+      state,
+      error: `Refusing profile migration while Chrome is running or profile lock files exist (${state.active_locks.join(', ') || 'active CDP session'}). Close Chrome first (e.g., \`veycraft cdp close\`), then re-run \`veycraft cdp migrate-profile\`.`,
+    };
+  }
+  if (state.conflict) {
+    return {
+      ok: false,
+      migrated: false,
+      blocked_by: 'profile_conflict',
+      state,
+      error: `Profile conflict detected: both ${state.canonical_rel}/ and ${state.legacy_rel}/ contain browser data. Refusing to overwrite or merge automatically; both profiles have been preserved untouched.`,
+    };
+  }
+  if (state.status !== 'legacy_only') {
+    return {
+      ok: true,
+      migrated: false,
+      already_canonical: state.status === 'canonical_ready',
+      state,
+      message: state.status === 'canonical_ready'
+        ? `Canonical profile ${state.canonical_rel}/ is already ready (no migration needed).`
+        : `No legacy browser data found in ${state.legacy_rel}/ to migrate.`,
+    };
+  }
+
+  fs.mkdirSync(path.dirname(state.canonical_dir), { recursive: true });
+  fs.cpSync(state.legacy_dir, state.canonical_dir, {
+    recursive: true,
+    force: false,
+    errorOnExist: false,
+    filter: (src) => !CHROME_LOCK_FILE_NAMES.includes(path.basename(src)),
+  });
+  const afterState = inspectChromeProfileState(root, { home });
+  return {
+    ok: true,
+    migrated: true,
+    preserved_legacy: true,
+    source_dir: state.legacy_dir,
+    target_dir: state.canonical_dir,
+    state: afterState,
+    message: `Copied legacy ${state.legacy_rel}/ -> ${state.canonical_rel}/ safely. Original ${state.legacy_rel}/ was preserved untouched.`,
+  };
+}
+
+export const VEYCRAFT_PRE_COMMIT_MARKER = '# veycraft pre-commit pii shield';
+export const LEGACY_PRE_COMMIT_MARKER = '# job-hunter-os pre-commit pii shield';
+
+export const SECRET_DETECTION_RULES = Object.freeze([
+  {
+    id: 'aws_access_key',
+    label: 'AWS access key ID',
+    re: /\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b/g,
+  },
+  {
+    id: 'google_api_key',
+    label: 'Google API key',
+    re: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  },
+  {
+    id: 'pem_private_key',
+    label: 'PEM private key header',
+    re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g,
+  },
+  {
+    id: 'slack_token',
+    label: 'Slack token',
+    re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+  },
+  {
+    id: 'stripe_secret',
+    label: 'Stripe secret/restricted key',
+    re: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g,
+  },
+  {
+    id: 'github_token',
+    label: 'GitHub token',
+    re: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b/g,
+  },
+  {
+    id: 'notion_token',
+    label: 'Notion token',
+    re: /\bntn_[A-Za-z0-9]{12,}\b/g,
+  },
+  {
+    id: 'ai_provider_key',
+    label: 'AI provider API key',
+    re: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/g,
+  },
+]);
+
+const SECRET_FALSE_POSITIVE_RE = /(?:EXAMPLE|PLACEHOLDER|YOUR[_-]?KEY|REPLACE[_-]?WITH|DUMMY|FAKE[_-]?KEY|0000000000|xxxxxxxxxx)/i;
+
+export function scanTextForSecrets(text) {
+  const findings = [];
+  const lines = String(text || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i];
+    if (!lineText) continue;
+    for (const rule of SECRET_DETECTION_RULES) {
+      rule.re.lastIndex = 0;
+      let match;
+      while ((match = rule.re.exec(lineText)) !== null) {
+        const raw = match[0];
+        if (rule.id !== 'pem_private_key' && SECRET_FALSE_POSITIVE_RE.test(raw)) continue;
+        const prefix = rule.id === 'pem_private_key'
+          ? '-----BEGIN ... PRIVATE KEY-----'
+          : `${raw.slice(0, Math.min(6, raw.length))}...[REDACTED]`;
+        findings.push({
+          rule_id: rule.id,
+          label: rule.label,
+          line: i + 1,
+          redacted: prefix,
+        });
+      }
     }
   }
+  return findings;
+}
+
+export function inspectGitPreCommitHook(root) {
+  const gitDir = path.join(root, '.git');
+  try {
+    if (!fs.existsSync(gitDir) || !fs.lstatSync(gitDir).isDirectory()) {
+      return { status: 'not_git_repo', active: false, path: null };
+    }
+    const hookFile = path.join(gitDir, 'hooks', 'pre-commit');
+    if (!fs.existsSync(hookFile)) {
+      return { status: 'missing', active: false, path: hookFile };
+    }
+    const st = fs.lstatSync(hookFile);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { status: 'unsafe_symlink', active: false, path: hookFile };
+    }
+    const content = fs.readFileSync(hookFile, 'utf8');
+    if (content.includes(VEYCRAFT_PRE_COMMIT_MARKER) || content.includes(LEGACY_PRE_COMMIT_MARKER)) {
+      return { status: 'veycraft_active', active: true, path: hookFile };
+    }
+    return { status: 'custom_hook_present', active: false, path: hookFile };
+  } catch {
+    return { status: 'error', active: false, path: null };
+  }
+}
+
+export function isGitPreCommitHookActive(root) {
+  return inspectGitPreCommitHook(root).active;
+}
+
+export function installGitPreCommitHook(root, home = os.homedir()) {
+  const status = inspectGitPreCommitHook(root);
+  if (status.status === 'not_git_repo' || status.status === 'unsafe_symlink' || status.status === 'error') {
+    return false;
+  }
+  // Never overwrite an unrelated custom pre-commit hook — and never falsely claim Veycraft's hook is active.
+  if (status.status === 'custom_hook_present') {
+    return false;
+  }
+  const hookFile = status.path;
+  const marker = VEYCRAFT_PRE_COMMIT_MARKER;
+  const secretRegexEre = '((AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|xox[baprs]-[0-9A-Za-z-]{10,}|(sk|rk)_(live|test)_[0-9A-Za-z]{16,}|ntn_[A-Za-z0-9]{12,}|sk-(proj-|ant-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})';
+  const nodeScannerScript = [
+    'const fs = require("node:fs");',
+    'const diff = fs.readFileSync(0, "utf8");',
+    'const rules = [',
+    '  { id: "aws_access_key", label: "AWS access key ID", re: /\\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\\b/g },',
+    '  { id: "google_api_key", label: "Google API key", re: /\\bAIza[0-9A-Za-z_-]{35}\\b/g },',
+    '  { id: "pem_private_key", label: "PEM private key header", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g },',
+    '  { id: "slack_token", label: "Slack token", re: /\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b/g },',
+    '  { id: "stripe_secret", label: "Stripe secret/restricted key", re: /\\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\\b/g },',
+    '  { id: "github_token", label: "GitHub token", re: /\\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\\b/g },',
+    '  { id: "notion_token", label: "Notion token", re: /\\bntn_[A-Za-z0-9]{12,}\\b/g },',
+    '  { id: "ai_provider_key", label: "AI provider API key", re: /\\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\\b/g },',
+    '];',
+    'const fpRe = /(?:EXAMPLE|PLACEHOLDER|YOUR[_-]?KEY|REPLACE[_-]?WITH|DUMMY|FAKE[_-]?KEY|0000000000|xxxxxxxxxx)/i;',
+    'const hits = new Set();',
+    'for (const line of diff.split(/\\r?\\n/)) {',
+    '  if (!line.startsWith("+") || line.startsWith("+++")) continue;',
+    '  const added = line.slice(1);',
+    '  for (const r of rules) {',
+    '    r.re.lastIndex = 0;',
+    '    let m;',
+    '    while ((m = r.re.exec(added)) !== null) {',
+    '      if (r.id !== "pem_private_key" && fpRe.test(m[0])) continue;',
+    '      hits.add(r.label);',
+    '    }',
+    '  }',
+    '}',
+    'if (hits.size > 0) {',
+    '  process.stderr.write("[veycraft PII Shield] BLOCKED commit containing secret/credential signature(s): " + [...hits].join(", ") + ". Value(s) redacted.\\n");',
+    '  process.exit(1);',
+    '}',
+  ].join('\n');
   const script = [
     '#!/usr/bin/env sh',
     marker,
@@ -459,9 +723,13 @@ export function installGitPreCommitHook(root, home = os.homedir()) {
     '      ;;',
     '  esac',
     'done',
-    'if git diff --cached -U0 | grep -E "^\\+.*(ntn_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})" >/dev/null 2>&1; then',
-    '  echo "[veycraft PII Shield] BLOCKED commit containing an API token signature (ntn_ / sk- / ghp_)." >&2',
-    '  exit 1',
+    'if command -v node >/dev/null 2>&1; then',
+    '  git diff --cached -U0 | node -e \'' + nodeScannerScript + '\'',
+    'else',
+    `  if git diff --cached -U0 | grep -E "^\\+" | grep -Ev "^\\+\\+\\+" | grep -E "${secretRegexEre}" >/dev/null 2>&1; then`,
+    '    echo "[veycraft PII Shield] BLOCKED commit containing a secret/credential signature (AWS / Google / PEM / Slack / Stripe / GitHub / Notion / AI key). Value redacted." >&2',
+    '    exit 1',
+    '  fi',
     'fi',
     'exit 0',
     '',
@@ -862,7 +1130,7 @@ export async function evaluateDoctorSnapshot({
   isGlobal = false,
   strict = false,
   offline = true,
-  readOnly = false,
+  readOnly = true,
   env = process.env,
   platform = process.platform,
   nodeVersion = process.versions.node,
@@ -1030,14 +1298,22 @@ export async function evaluateDoctorSnapshot({
     logOk(`Profile & Resume Links: ${linkAudit.validSyntax} well-formed URL(s) verified`);
   }
 
-  const profileExists = fs.existsSync(path.join(root, 'browser-profile'));
-  checkGate('Browser Profile Directory', profileExists, 'run `login` to initialize browser-profile/');
+  const profileState = inspectChromeProfileState(root, { home });
+  const profileExists = profileState.canonical_exists;
+  checkGate('Browser Profile Directory', profileExists, 'run `veycraft cdp login` to initialize workspace/.chrome-profile/');
+  if (profileState.warning) {
+    logWarn(`Browser Profile Migration: ${profileState.warning} ${profileState.guidance}`);
+  }
 
-  const preCommitActive = readOnly
-    ? isGitPreCommitHookActive(root)
-    : installGitPreCommitHook(root, home);
-  if (preCommitActive) {
+  // Normal `doctor` is strictly read-only; hook installation happens ONLY in `init` or `doctor --fix`.
+  const hookInfo = inspectGitPreCommitHook(root);
+  const preCommitActive = hookInfo.active;
+  if (hookInfo.status === 'veycraft_active') {
     logOk('Git Pre-Commit PII Shield: .git/hooks/pre-commit active');
+  } else if (hookInfo.status === 'custom_hook_present') {
+    logWarn('Git Pre-Commit PII Shield: custom non-Veycraft .git/hooks/pre-commit detected (Veycraft shield NOT active; custom hook preserved)');
+  } else if (hookInfo.status === 'missing') {
+    logWarn('Git Pre-Commit PII Shield: .git/hooks/pre-commit not installed (run `veycraft doctor --fix` or `veycraft init`)');
   }
 
   const mcpStatus = [];
@@ -1179,7 +1455,9 @@ export async function evaluateDoctorSnapshot({
       total: gates.total,
     },
     browser_profile_present: profileExists,
+    browser_profile: profileState,
     git_pre_commit_shield: preCommitActive,
+    git_pre_commit_status: hookInfo.status,
     notion_token_set: Boolean(env.NOTION_TOKEN),
     mcp_configs: mcpStatus,
     global_ide_paths: globalIdePaths,
@@ -2366,7 +2644,7 @@ export function syncMcpConfigs({
     throw new Error('Invalid mcp/mcp.template.json playwright server definition.');
   }
 
-  const profileDir = path.join(resolvedRoot, 'browser-profile');
+  const profileDir = resolveCanonicalChromeProfileDir(resolvedRoot, { home });
   const rawPlaywrightCfg = {
     ...tplPlaywright,
     args: tplPlaywright.args.map(a => (a.startsWith('--user-data-dir=') ? `--user-data-dir=${profileDir}` : a)),
@@ -2724,7 +3002,26 @@ export async function runDoctorFix({
     remainingActions.push('Reload your IDE window (or reload MCP servers) once so the updated MCP config(s) take effect.');
   }
 
-  // 3. Re-evaluate doctor snapshot after fixes.
+  // 2b. Explicitly install or upgrade Veycraft's Git pre-commit PII/secret shield during `doctor --fix` (never overwrites custom hooks).
+  const hookBefore = inspectGitPreCommitHook(resolvedRoot);
+  if (hookBefore.status === 'missing' || hookBefore.status === 'veycraft_active') {
+    const prevHookContent = hookBefore.status === 'veycraft_active' && hookBefore.path && fs.existsSync(hookBefore.path)
+      ? fs.readFileSync(hookBefore.path, 'utf8')
+      : null;
+    const installedHook = installGitPreCommitHook(resolvedRoot, home);
+    const nextHookContent = installedHook && hookBefore.path && fs.existsSync(hookBefore.path)
+      ? fs.readFileSync(hookBefore.path, 'utf8')
+      : null;
+    if (installedHook && prevHookContent !== nextHookContent) {
+      fixedItems.push(`${hookBefore.status === 'missing' ? 'Installed' : 'Upgraded'} Git Pre-Commit PII & Secret Shield -> ${hookBefore.path}`);
+    } else if (installedHook) {
+      unchangedItems.push(`Git Pre-Commit PII & Secret Shield already up to date (${hookBefore.path})`);
+    }
+  } else if (hookBefore.status === 'custom_hook_present') {
+    allWarnings.push(`Preserved existing custom .git/hooks/pre-commit at ${hookBefore.path} (Veycraft PII shield not installed).`);
+  }
+
+  // 3. Re-evaluate doctor snapshot after fixes (strictly read-only).
   const postSnap = await evaluateDoctorSnapshot({
     root: resolvedRoot,
     source: resolvedSource,
@@ -2732,7 +3029,7 @@ export async function runDoctorFix({
     isGlobal,
     strict,
     offline,
-    readOnly: false,
+    readOnly: true,
     env,
     platform,
     existsSync,

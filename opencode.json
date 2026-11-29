@@ -12,7 +12,7 @@
         "-y",
         "@playwright/mcp@0.0.86",
         "--caps=pdf",
-        "--user-data-dir=./browser-profile"
+        "--user-data-dir=./workspace/.chrome-profile"
       ],
       "environment": {
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",

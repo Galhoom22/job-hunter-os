@@ -51,14 +51,14 @@ All 8 tools advertise `readOnlyHint: true`, `destructiveHint: false`, `idempoten
 
 ## 2. Optional External MCP Tools (Playwright & Notion)
 
-Fast-start CV tailoring workflows (`/demo` and `/quick-tailor`) and offline CLI tools (`audit`, `proof`, `eval`, `pre-submit`, `mcp`) work without any external MCP server. When you are ready for browser-assisted discovery, PDF export, or Notion sync, the canonical external MCP definition is [`mcp/mcp.template.json`](mcp.template.json) (synced automatically via `veycraft sync-mcp`; see also [`claude_desktop_config.example.json`](claude_desktop_config.example.json)). Paste it into your IDE's MCP configuration with `./browser-profile` pointing to your local clone (or agent folder):
+Fast-start CV tailoring workflows (`/demo` and `/quick-tailor`) and offline CLI tools (`audit`, `proof`, `eval`, `pre-submit`, `mcp`) work without any external MCP server. When you are ready for browser-assisted discovery, PDF export, or Notion sync, the canonical external MCP definition is [`mcp/mcp.template.json`](mcp.template.json) (synced automatically via `veycraft sync-mcp`; see also [`claude_desktop_config.example.json`](claude_desktop_config.example.json)). Paste it into your IDE's MCP configuration with `./workspace/.chrome-profile` pointing to your local clone (or agent folder):
 
 ```json
 {
   "mcpServers": {
     "playwright": {
       "command": "npx",
-      "args": ["-y", "@playwright/mcp@0.0.86", "--caps=pdf", "--user-data-dir=./browser-profile"]
+      "args": ["-y", "@playwright/mcp@0.0.86", "--caps=pdf", "--user-data-dir=./workspace/.chrome-profile"]
     },
     "notion": {
       "command": "npx",
@@ -71,7 +71,7 @@ Fast-start CV tailoring workflows (`/demo` and `/quick-tailor`) and offline CLI 
 }
 ```
 
-- **Playwright MCP (optional, required only for browser workflows):** Launches Chromium with persistent `./browser-profile` so you log in manually once and keep sessions private on disk. Never commit `browser-profile/`.
+- **Playwright MCP (optional, required only for browser workflows):** Launches Chromium with persistent `./workspace/.chrome-profile` so you log in manually once and keep sessions private on disk. Never commit `workspace/.chrome-profile/` (or any legacy `browser-profile/`).
 - **Notion MCP (optional):** Off by default (`storage_adapters.notion_mcp: false` in `config/guardrails.yaml`). If you want Notion tracking, set `NOTION_TOKEN` in your IDE's secret/env config, share a parent page with your Notion integration, and record your database IDs in `context/preferences.yaml`. Local JSON under `logs/` is always primary.
 
 ## Manual login once

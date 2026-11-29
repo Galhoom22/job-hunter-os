@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Veycraft inspectable cross-platform installer (macOS / Linux)
 # Supports: --dry-run, --uninstall, --help
-# Never deletes private user data (context/, logs/, browser-profile/).
+# Never deletes private user data (context/, logs/, workspace/.chrome-profile/, or legacy browser-profile/).
 
 REPO_URL="https://github.com/redasalem/veycraft.git"
 PINNED_SIGNING_PRINCIPAL="192090175+redasalem@users.noreply.github.com"
@@ -52,7 +52,7 @@ HOME_DIR="$(resolve_home_dir)"
 if [ "$UNINSTALL" -eq 1 ]; then
   echo "[veycraft] Safe Uninstall Guide (no personal data deleted):"
   echo "  1. If installed globally via npm: npm uninstall -g veycraft"
-  echo "  2. Your private career data in ${HOME_DIR} (context/, logs/, browser-profile/) is preserved."
+  echo "  2. Your private career data in ${HOME_DIR} (context/, logs/, workspace/.chrome-profile/, and any legacy browser-profile/) is preserved."
   echo "  3. To remove Veycraft files completely later (optional): rm -rf \"${HOME_DIR}\""
   exit 0
 fi
@@ -62,7 +62,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  Repository:  ${REPO_URL}"
   echo "  Target Home: ${HOME_DIR}"
   echo "  Actions:     clone/pull repo -> verify Node >= 22 -> run 'node ${HOME_DIR}/bin/cli.mjs init --global'"
-  echo "  Preserved:   ${HOME_DIR}/context/, ${HOME_DIR}/logs/, ${HOME_DIR}/browser-profile/, existing custom IDE rules"
+  echo "  Preserved:   ${HOME_DIR}/context/, ${HOME_DIR}/logs/, ${HOME_DIR}/workspace/.chrome-profile/, existing custom IDE rules"
   exit 0
 fi
 
@@ -82,7 +82,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 if [ -d "${HOME_DIR}/.git" ]; then
-  echo "[veycraft] Updating existing checkout in ${HOME_DIR} (preserving context/, logs/, browser-profile/)..."
+  echo "[veycraft] Updating existing checkout in ${HOME_DIR} (preserving context/, logs/, workspace/.chrome-profile/, and any legacy browser-profile/)..."
   git -C "${HOME_DIR}" remote set-url origin "${REPO_URL}" 2>/dev/null || true
   git -C "${HOME_DIR}" pull --ff-only origin main || echo "[veycraft] Warning: could not pull; keeping existing checkout."
 elif [ -e "${HOME_DIR}" ]; then
@@ -110,7 +110,7 @@ else
   mkdir -p "${HOME}/.agents/skills" "${HOME}/.claude/skills" "${HOME}/.claude/commands" \
            "${HOME}/.gemini/antigravity/global_workflows" "${HOME}/.antigravity/skills" \
            "${HOME_DIR}/logs/runs" "${HOME_DIR}/logs/resumes" "${HOME_DIR}/logs/screenshots" \
-           "${HOME_DIR}/assets" "${HOME_DIR}/browser-profile"
+           "${HOME_DIR}/assets" "${HOME_DIR}/workspace/.chrome-profile"
 
   cp -r "${HOME_DIR}/.agents/skills/." "${HOME}/.agents/skills/"
   cp -r "${HOME_DIR}/.agents/skills/." "${HOME}/.claude/skills/"

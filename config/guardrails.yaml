@@ -1,7 +1,8 @@
 # Safety settings read by every skill. Start with dry_run: true.
 dry_run: true
-# approve_before_submit is the only permitted live submission mode (no score-based or batch auto-submit bypass).
+# approve_before_submit is the only permitted live submission mode (autopilot auto-submit is disabled; no score-based or batch bypass).
 # dry_run: true always blocks final Submit clicks until explicitly disabled by the owner.
+# Every final submission requires one-time per-application human confirmation (`veycraft cdp approve-submit` or manual click).
 approval_mode: approve_before_submit
 max_applications_per_day: 20
 max_per_platform:
@@ -51,7 +52,9 @@ warmup_mode:
   initial_cap: 5
   stage_days: 3
   increment: 5
+# Set enabled: true (with your local IANA timezone) to enforce active_hours programmatically in pre-submit and CDP gates.
 active_hours:
+  enabled: false
   start: "09:00"
   end: "20:00"
   timezone: UTC

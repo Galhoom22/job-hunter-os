@@ -122,7 +122,7 @@ Whenever presenting discovered jobs in the Mission Control table, always include
 1. When starting a job search, inform the user upfront that we will **prioritize Easy Apply jobs first** and review each job description for fit.
 2. In the Mission Control table, include both **Match %** and **Tailored CV Needed?** (`Yes` / `No`, based on whether the existing base CV already covers the role's core domain competencies or needs targeted keyword/summary alignment).
 3. **Full-JD Fit Gate Before Tailoring:** Never tailor a CV or open a form for a role based on a search card alone. Expand and read the full JD first through `skills/28-recruiter-brand-and-domain-intelligence.md` Steps 1–2 (checking hidden country/residency locks, mandatory licensure/compliance gates, core domain mismatches, unstated seniority/burnout scope jumps, and knock-outs vs. HR wishlist items), state clearly whether the job is a genuine fit or `SKIP`, and only tailor after the owner confirms.
-4. If the user asks to create a tailored CV, ask first whether they prefer **(A) Local AI Tailoring** or **(B) External Web Tailoring (`https://www.resume-tailor-ai.tech/`)**, and then proceed with their chosen method.
+4. **Local-First Tailoring Default:** Keep all CV tailoring strictly local-first (`skills/03-tailor-resume-and-verify.md`, `HTML`/`TXT`/Word-compatible `.doc`/local Chrome Headless `.pdf`) — never direct the user to upload private CVs to external third-party tailoring websites.
 
 ### Fast-Track & Skip Aggregators
 To maximize speed and minimize friction:

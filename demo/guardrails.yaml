@@ -36,6 +36,7 @@ warmup_mode:
   stage_days: 3
   increment: 5
 active_hours:
+  enabled: false
   start: "09:00"
   end: "20:00"
   timezone: UTC

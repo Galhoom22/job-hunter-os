@@ -36,6 +36,9 @@ import {
   verifyArtifactTarget,
   evaluatePreSubmitWithDraft,
   syncMcpConfigs,
+  resolveCanonicalChromeProfileDir,
+  inspectChromeProfileState,
+  CHROME_LOCK_FILE_NAMES,
 } from './core-ops.mjs';
 import { startMcpServer } from './mcp-server.mjs';
 import { startUiServer } from './ui-server.mjs';
@@ -734,8 +737,8 @@ function scaffoldFrom(srcRoot, targetRoot, { isUpdate = false, ide = 'all' } = {
     if (fs.existsSync(drop)) writeAtomic(path.join(dstCtx, 'DROP_YOUR_FILES_HERE.md'), fs.readFileSync(drop), { preserve: true });
   }
 
-  // Ensure runtime directories & starter logs (preserve existing logs)
-  for (const d of ['logs/runs', 'logs/resumes', 'logs/screenshots', 'logs/insights', 'logs/exports', 'logs/backups', 'assets', 'browser-profile']) {
+  // Ensure runtime directories & starter logs (preserve existing logs & legacy browser-profile/)
+  for (const d of ['logs/runs', 'logs/resumes', 'logs/screenshots', 'logs/insights', 'logs/exports', 'logs/backups', 'logs/approvals', 'assets', 'workspace/.chrome-profile']) {
     const p = path.join(targetRoot, d);
     refuseSymlink(p);
     fs.mkdirSync(p, { recursive: true });
@@ -788,9 +791,9 @@ function cmdInit() {
   console.log('   No browser login required.');
   console.log('');
   console.log('3. Want the full Career OS?');
-  console.log(`   Run \`${isGlobal ? 'login --global' : 'login'}\`, then \`/setup\`.`);
+  console.log(`   Run \`${isGlobal ? 'veycraft login --global' : 'veycraft cdp login'}\`, then \`/setup\`.`);
   console.log('');
-  info('Nothing is submitted automatically. You remain in control.');
+  info('Nothing is submitted automatically. Every final submission requires explicit human approval.');
 }
 
 // ---------------- update ----------------
@@ -847,7 +850,7 @@ function cmdUpdate() {
     }
     const ideFiles = installIdeSkills(srcRoot, ROOT, { isGlobal, ide: opts.ide, preserve: false });
     ok(`Updated skills, adapters, templates, and AGENTS.md at ${ROOT} (${ideFiles} IDE file(s) refreshed).`);
-    info('Preserved your private context/, logs/, config/guardrails.yaml, assets/, and browser-profile/.');
+    info('Preserved your private context/, logs/, config/guardrails.yaml, assets/, workspace/.chrome-profile/, and any legacy browser-profile/.');
   } finally {
     try {
       fs.rmSync(temp, { recursive: true, force: true });
@@ -876,7 +879,7 @@ async function cmdDoctor() {
         isGlobal,
         strict: opts.strict,
         offline: true,
-        readOnly: false,
+        readOnly: true,
       });
 
   if (jsonMode) {
@@ -928,12 +931,16 @@ function findBrowser() {
 }
 
 function cmdLogin() {
-  const profile = path.join(ROOT, 'browser-profile');
+  const profileState = inspectChromeProfileState(ROOT, { home: HOME });
+  const profile = resolveCanonicalChromeProfileDir(ROOT, { home: HOME });
+  if (profileState.warning) {
+    warn(`${profileState.warning} ${profileState.guidance}`);
+  }
   refuseSymlink(profile);
   fs.mkdirSync(profile, { recursive: true });
-  for (const lockName of ['SingletonLock', 'SingletonCookie', 'lockfile']) {
+  for (const lockName of CHROME_LOCK_FILE_NAMES) {
     if (fs.existsSync(path.join(profile, lockName))) {
-      throw new Error(`Browser profile is currently locked (${lockName}) by another running browser/Playwright session. Close it first.`);
+      throw new Error(`Browser profile (${profile}) is currently locked (${lockName}) by another running Chrome/CDP session. Use \`veycraft cdp login\` to open a login tab in the running browser without closing tabs, or close Chrome first.`);
     }
   }
   const browser = findBrowser();
@@ -941,17 +948,18 @@ function cmdLogin() {
     throw new Error('No Chrome/Chromium/Edge binary found. Install Chrome or ask Playwright MCP to open a headed browser during /setup.');
   }
   const urls = ['https://www.linkedin.com/login', 'https://wellfound.com/login', 'https://wuzzuf.net/login'];
-  const child = spawn(browser, [`--user-data-dir=${profile}`, '--no-first-run', '--new-window', ...urls], {
+  const child = spawn(browser, [`--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--new-window', ...urls], {
     detached: true,
     stdio: 'ignore',
+    windowsHide: false,
   });
   child.on('error', err => {
     fail(`Browser launch failed: ${err.message}`);
     process.exitCode = 1;
   });
   child.unref();
-  ok(`Opened browser with persistent profile: ${profile}`);
-  info('Log in manually to LinkedIn, Wellfound, and Wuzzuf, then close the browser window before starting Playwright MCP.');
+  ok(`Opened browser with canonical persistent profile: ${profile}`);
+  info('Log in manually to LinkedIn, Wellfound, and Wuzzuf, then close the browser window (or use `veycraft cdp login` to attach to CDP).');
 }
 
 function readApplicationsLog(root) {
@@ -1148,11 +1156,15 @@ function isPidAlive(pid) {
 }
 
 function cmdUnlock() {
-  const profile = path.join(ROOT, 'browser-profile');
+  const profileState = inspectChromeProfileState(ROOT, { home: HOME });
+  const profile = resolveCanonicalChromeProfileDir(ROOT, { home: HOME });
+  if (profileState.warning) {
+    warn(`${profileState.warning} ${profileState.guidance}`);
+  }
   refuseSymlink(profile);
   if (!fs.existsSync(profile)) {
     fs.mkdirSync(profile, { recursive: true });
-    ok(`Initialized clean browser-profile directory at ${profile} (0 lock files).`);
+    ok(`Initialized clean canonical profile directory at ${profile} (0 lock files).`);
     return;
   }
 
@@ -1169,7 +1181,7 @@ function cmdUnlock() {
           const pid = Number(match[1]);
           if (isPidAlive(pid)) {
             throw new Error(
-              `Active Chromium/Playwright session detected (PID ${pid} via SingletonLock -> ${linkTarget}). Close the running browser/Playwright session before running unlock.`,
+              `Active Chromium/CDP session detected (PID ${pid} via SingletonLock -> ${linkTarget}). Close the running browser session before running unlock.`,
             );
           }
         }
@@ -1191,13 +1203,13 @@ function cmdUnlock() {
       if (e?.code === 'ENOENT') continue;
       if (e?.code === 'EBUSY' || e?.code === 'EPERM') {
         throw new Error(
-          `Cannot remove ${name} — browser-profile is actively locked by a running Chromium/Playwright process. Close all Chromium/Playwright windows and re-run unlock.`,
+          `Cannot remove ${name} — canonical profile (${profile}) is actively locked by a running Chromium/CDP process. Close all Chromium windows and re-run unlock.`,
         );
       }
       throw e;
     }
   }
-  ok(`Unlocked browser-profile at ${profile} (${removed} stale Chromium lock file(s) removed).`);
+  ok(`Unlocked canonical profile at ${profile} (${removed} stale Chromium lock file(s) removed).`);
 }
 
 function cmdBackup() {
@@ -2005,10 +2017,10 @@ Core & Verification Commands:
   veycraft career sync <subcommand> [--help]       Local Notion sync preview, approval, reservation & recovery (alias: \`veycraft notion-sync\`)
   veycraft pre-submit [--draft <f> | --text <t>] [--platform <p> --company <c> --title <t> --url <u> --job-id <id>] [--json] Pre-submit cap, dedup, blacklist & word-cap gate
   veycraft onboard [--cv <p>] [--role <t>] [--stack <a,b>] [--min-budget <n>] [--non-interactive] [--json] 60-second setup wizard + context/brief.json compiler
-  veycraft brief [--refresh] [--no-write] [--autopilot | --no-autopilot] [--json] Compile/read context/brief.json (< 400 tokens, zero PII, opt-in autopilot)
+  veycraft brief [--refresh] [--no-write] [--ensure-baseline-pdf] [--reuse-cv-threshold <0..10>] [--tailor-cv-threshold <0..10>] [--json] Compile/read context/brief.json (< 400 tokens, zero PII)
   veycraft feed-scan (--all | --url <u> | --file <p>) [--top <n>] [--min-budget <n>] [--json] Zero-token SSRF-safe RSS/Atom/JSON radar & daily digest
   veycraft browser-script <distill-feed|distill-form|batch-fill> [--json] Output read-only DOM distiller or non-submitting batch-fill payload
-  veycraft cdp <status|login|close|open|snapshot|eval|click|fill|fill-many|wait|upload> [--port 9222] [--json] Native 127.0.0.1 Chrome DevTools Protocol CLI (zero MCP lock-in)
+  veycraft cdp <status|login|close|open|snapshot|eval|click|fill|fill-many|wait|upload|approve-submit|migrate-profile> [--port 9222] [--json] Native 127.0.0.1 Chrome DevTools Protocol CLI (zero MCP lock-in)
   veycraft eval [--baseline | --file <json> | --journeys] Run deterministic safety assertions & journey tests
   veycraft proof [--global | -g]                   Generate reproducible proof-card.svg & proof-card.md
   veycraft status [--global | -g] [--json]         Print readiness gates, warm-up cap & pipeline funnel summary
@@ -2017,7 +2029,7 @@ Workspace & Maintenance Commands:
   veycraft ui [--port <n>] [--no-open] [--workspace <dir> | -g] Start offline read-only Web UI on 127.0.0.1
   veycraft mcp [--global | -g]                    Start native read-only offline MCP server over stdio
   veycraft sync-mcp [-g] [--with-veycraft] [--dry-run] [--json] Safely merge Playwright, Notion & opt-in Veycraft MCP
-  veycraft login [--global | -g]                   Open Chrome/Chromium with persistent browser-profile/
+  veycraft login [--global | -g]                   Open Chrome/Chromium with canonical workspace/.chrome-profile/
   veycraft bundle [--global | -g]                  Export single-file web-chat prompt bundle
   veycraft dashboard [--global | -g] [--no-open]   Generate local Kanban dashboard at logs/exports/dashboard.html
   veycraft backup [--global | -g]                  Verify JSON logs & snapshot context/ + logs/ to logs/backups/

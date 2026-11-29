@@ -20,7 +20,7 @@
         "-y",
         "@playwright/mcp@0.0.86",
         "--caps=pdf",
-        "--user-data-dir=/ABS/PATH/TO/veycraft/browser-profile"
+        "--user-data-dir=/ABS/PATH/TO/veycraft/workspace/.chrome-profile"
       ],
       "env": {
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",

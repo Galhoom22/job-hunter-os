@@ -26,6 +26,10 @@ const {
   buildChromeDevtoolsMcpServer,
   evaluateDoctorSnapshot,
   runDoctorFix,
+  isGitPreCommitHookActive,
+  inspectGitPreCommitHook,
+  installGitPreCommitHook,
+  scanTextForSecrets,
 } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
 
 function makeTempDir(prefix) {
@@ -581,6 +585,194 @@ test('8. evaluateDoctorSnapshot enforces Node.js >= 22 runtime requirement clean
     );
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('9. P0.4 Honest doctor: strictly read-only in a Git repo, accurate custom hook detection, and expanded secret detection without printing values', async () => {
+  const ws = makeTempDir('veycraft-doctor-p04-');
+  const fakeHome = makeTempDir('veycraft-doctor-p04-home-');
+  try {
+    fs.mkdirSync(path.join(ws, '.git', 'hooks'), { recursive: true });
+    const hookPath = path.join(ws, '.git', 'hooks', 'pre-commit');
+    const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, VEYCRAFT_HOME: path.join(fakeHome, '.veycraft'), NO_COLOR: '1' };
+
+    // 1. Normal `veycraft doctor` inside a Git repo causes ZERO filesystem mutations (does NOT create .git/hooks/pre-commit)
+    const docCli = spawnSync(process.execPath, [CLI_PATH, 'doctor', '--json'], { cwd: ws, env, encoding: 'utf8' });
+    assert.ok(docCli.stdout.trim().startsWith('{'), docCli.stderr);
+    const parsedDoc = JSON.parse(docCli.stdout);
+    assert.equal(fs.existsSync(hookPath), false, 'Normal `veycraft doctor` must NEVER create .git/hooks/pre-commit');
+    assert.equal(parsedDoc.git_pre_commit_shield, false);
+    assert.equal(parsedDoc.git_pre_commit_status, 'missing');
+
+    // 2. Unrelated custom pre-commit hook is NEVER falsely reported as Veycraft hook and is preserved by `doctor --fix`
+    const customHookContent = '#!/usr/bin/env sh\necho "custom husky hook"\n';
+    fs.writeFileSync(hookPath, customHookContent, 'utf8');
+    assert.equal(isGitPreCommitHookActive(ws), false, 'Unrelated pre-commit hook must NEVER be identified as Veycraft hook');
+    assert.equal(inspectGitPreCommitHook(ws).status, 'custom_hook_present');
+    assert.equal(installGitPreCommitHook(ws, fakeHome), false, 'installGitPreCommitHook must refuse overwriting custom hook and return false');
+    assert.equal(fs.readFileSync(hookPath, 'utf8'), customHookContent);
+
+    const fixCustom = await runDoctorFix({ root: ws, source: SOURCE_ROOT, home: fakeHome, offline: true });
+    assert.equal(fixCustom.payload.git_pre_commit_shield, false);
+    assert.equal(fixCustom.payload.git_pre_commit_status, 'custom_hook_present');
+    assert.equal(fs.readFileSync(hookPath, 'utf8'), customHookContent);
+
+    // 3. Removing custom hook -> `doctor --fix` explicitly installs Veycraft pre-commit hook
+    fs.rmSync(hookPath);
+    const fixInstall = await runDoctorFix({ root: ws, source: SOURCE_ROOT, home: fakeHome, offline: true });
+    assert.equal(fs.existsSync(hookPath), true);
+    assert.equal(fixInstall.payload.git_pre_commit_shield, true);
+    assert.equal(fixInstall.payload.git_pre_commit_status, 'veycraft_active');
+    const hookText = fs.readFileSync(hookPath, 'utf8');
+    assert.match(hookText, /# veycraft pre-commit pii shield/);
+    assert.match(hookText, /AKIA/);
+    assert.match(hookText, /AIza/);
+    assert.match(hookText, /PRIVATE KEY/);
+    assert.match(hookText, /xox\[baprs\]/);
+    assert.match(hookText, /live\|test/);
+
+    // 4. Expanded secret detection catches AWS, Google, PEM, Slack, Stripe, GitHub, Notion, AI keys & redacts values
+    const fakeAws = 'AKIA' + '9K7M2P4Q8R1S3T5V';
+    const fakeGoogle = 'AIza' + 'SyD8x9K2m4N6p8Q1r3S5t7U9v1W3x5Y7z9A';
+    const fakePem = '-----BEGIN RSA ' + 'PRIVATE KEY-----';
+    const fakeSlack = 'xoxb-' + '123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx';
+    const fakeStripe = 'sk_live_' + '51AbCdEfGhIjKlMnOpQrStUv';
+    const fakeGithub = 'ghp_' + 'AbCdEfGhIjKlMnOpQrStUvWxYz1234567890';
+    const fakeNotion = 'ntn_' + '9876543210AbCdEfGh';
+    const fakeOpenAi = 'sk-proj-' + 'AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+
+    const samplePayload = [fakeAws, fakeGoogle, fakePem, fakeSlack, fakeStripe, fakeGithub, fakeNotion, fakeOpenAi].join('\n');
+    const hits = scanTextForSecrets(samplePayload);
+    const hitIds = new Set(hits.map(h => h.rule_id));
+    for (const expected of ['aws_access_key', 'google_api_key', 'pem_private_key', 'slack_token', 'stripe_secret', 'github_token', 'notion_token', 'ai_provider_key']) {
+      assert.ok(hitIds.has(expected), `Expected secret detector to flag ${expected}`);
+    }
+    const serializedHits = JSON.stringify(hits);
+    for (const rawSecret of [fakeAws, fakeGoogle, fakeSlack, fakeStripe, fakeGithub, fakeNotion, fakeOpenAi]) {
+      assert.equal(serializedHits.includes(rawSecret), false, 'Secret findings must NEVER reproduce raw secret values');
+    }
+
+    // False-positive controls skip documented placeholder examples
+    const placeholderText = 'AKIAIOSFODNN7EXAMPLE\nsk_test_PLACEHOLDER0000000000\nAIzaSyEXAMPLE00000000000000000000000000\n';
+    assert.deepEqual(scanTextForSecrets(placeholderText), []);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('10. P0.2 active_hours guardrail is enforced deterministically in evaluatePreSubmitGate', async () => {
+  const { evaluatePreSubmitGate, evaluateActiveHoursWindow } = await import(
+    pathToFileURL(path.join(BIN_DIR, 'career-intelligence.mjs')).href
+  );
+  const ws = makeTempDir('veycraft-active-hours-');
+  const fakeHome = makeTempDir('veycraft-active-hours-home-');
+  try {
+    fs.mkdirSync(path.join(ws, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'logs', 'applications-log.json'), '[]\n', 'utf8');
+    fs.writeFileSync(
+      path.join(ws, 'config', 'guardrails.yaml'),
+      'dry_run: false\nmax_applications_per_day: 10\nactive_hours:\n  enabled: true\n  start: "09:00"\n  end: "17:00"\n  timezone: UTC\n',
+      'utf8',
+    );
+
+    // Inside window (12:30 UTC) -> allowed
+    const inside = evaluatePreSubmitGate(ws, { platform: 'greenhouse', url: 'https://boards.greenhouse.io/acme/1' }, {
+      home: fakeHome,
+      nowIso: '2026-11-28T12:30:00Z',
+    });
+    assert.equal(inside.allowed, true);
+    assert.equal(inside.checks.active_hours.enabled, true);
+    assert.equal(inside.checks.active_hours.ok, true);
+
+    // Outside window (22:15 UTC) -> BLOCKED with outside_active_hours
+    const outside = evaluatePreSubmitGate(ws, { platform: 'greenhouse', url: 'https://boards.greenhouse.io/acme/1' }, {
+      home: fakeHome,
+      nowIso: '2026-11-28T22:15:00Z',
+    });
+    assert.equal(outside.allowed, false);
+    assert.equal(outside.checks.active_hours.ok, false);
+    assert.ok(outside.violations.some(v => v.code === 'outside_active_hours'));
+
+    // Overnight window support (22:00 - 06:00 UTC)
+    assert.equal(evaluateActiveHoursWindow({ enabled: true, start: '22:00', end: '06:00', timezone: 'UTC' }, '2026-11-28T23:30:00Z').ok, true);
+    assert.equal(evaluateActiveHoursWindow({ enabled: true, start: '22:00', end: '06:00', timezone: 'UTC' }, '2026-11-28T14:00:00Z').ok, false);
+
+    // Disabled active_hours passes at any time
+    assert.equal(evaluateActiveHoursWindow({ enabled: false, start: '09:00', end: '17:00', timezone: 'UTC' }, '2026-11-28T23:30:00Z').ok, true);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('11. SEC-P0-07 & Section 3.4: Real Git pre-commit hook blocks real secret on EXAMPLE/PLACEHOLDER line without printing secret, and cmdLogin checks all Chrome locks', async () => {
+  const { CHROME_LOCK_FILE_NAMES } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
+  assert.ok(CHROME_LOCK_FILE_NAMES.includes('SingletonSocket'));
+  assert.ok(CHROME_LOCK_FILE_NAMES.includes('DevToolsActivePort'));
+
+  const repoDir = makeTempDir('veycraft-git-hook-real-');
+  const fakeHome = makeTempDir('veycraft-git-hook-home-');
+  try {
+    const gitEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      GIT_AUTHOR_NAME: 'Veycraft Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Veycraft Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+      NO_COLOR: '1',
+    };
+    const initRes = spawnSync('git', ['init'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' });
+    assert.equal(initRes.status, 0, initRes.stderr);
+
+    assert.equal(installGitPreCommitHook(repoDir, fakeHome), true);
+
+    // 1. Real-format synthetic secret on a line that ALSO contains EXAMPLE and PLACEHOLDER MUST be BLOCKED
+    const realLikeSecret = 'AKIA' + '9K7M2P4Q8R1S3T5V';
+    const trickFile = path.join(repoDir, 'config-sample.js');
+    fs.writeFileSync(
+      trickFile,
+      `// EXAMPLE PLACEHOLDER comment\nconst EXAMPLE_KEY = "${realLikeSecret}";\n`,
+      'utf8',
+    );
+    assert.equal(spawnSync('git', ['add', 'config-sample.js'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).status, 0);
+    const blockedCommit = spawnSync('git', ['commit', '-m', 'should block'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' });
+    assert.notEqual(blockedCommit.status, 0, 'Pre-commit hook MUST block real secret even when EXAMPLE/PLACEHOLDER appears on the same line');
+    const combinedOutput = `${blockedCommit.stdout || ''}\n${blockedCommit.stderr || ''}`;
+    assert.match(combinedOutput, /BLOCKED commit containing secret/i);
+    assert.equal(combinedOutput.includes(realLikeSecret), false, 'Pre-commit hook output must NEVER expose the raw secret value');
+
+    // 2. Genuine documented placeholder token commits cleanly
+    fs.writeFileSync(
+      trickFile,
+      `const DOC_KEY = "AKIAIOSFODNN7EXAMPLE";\n`,
+      'utf8',
+    );
+    assert.equal(spawnSync('git', ['add', 'config-sample.js'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).status, 0);
+    const allowedCommit = spawnSync('git', ['commit', '-m', 'placeholder ok'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' });
+    assert.equal(allowedCommit.status, 0, `Expected genuine placeholder commit to succeed: ${allowedCommit.stderr}`);
+
+    // 3. Section 3.4: `veycraft login` refuses launching when DevToolsActivePort or SingletonSocket exists in workspace/.chrome-profile/
+    const profileDir = path.join(repoDir, 'workspace', '.chrome-profile');
+    fs.mkdirSync(profileDir, { recursive: true });
+    for (const lockName of ['DevToolsActivePort', 'SingletonSocket']) {
+      const lockPath = path.join(profileDir, lockName);
+      fs.writeFileSync(lockPath, '9222\n', 'utf8');
+      const loginRes = spawnSync(process.execPath, [CLI_PATH, 'login'], {
+        cwd: repoDir,
+        env: { ...gitEnv, VEYCRAFT_HOME: repoDir },
+        encoding: 'utf8',
+      });
+      assert.notEqual(loginRes.status, 0, `cmdLogin must refuse launch when ${lockName} lock exists`);
+      assert.match(`${loginRes.stdout}\n${loginRes.stderr}`, new RegExp(lockName));
+      fs.rmSync(lockPath, { force: true });
+    }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
