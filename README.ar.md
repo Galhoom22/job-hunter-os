@@ -16,17 +16,17 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
 [![Veycraft MCP server](https://glama.ai/mcp/servers/redasalem/veycraft/badges/score.svg)](https://glama.ai/mcp/servers/redasalem/veycraft)
 
-**[الحزمة على npm ↗](https://www.npmjs.com/package/veycraft)** · **[معاينة تفاعلية ↗](https://redasalem.github.io/veycraft/)** · **[التشغيل في 60 ثانية](#التشغيل-في-60-ثانية)** · **[كيف يعمل](#كيف-يعمل)** · **[3 مسارات عملية](#3-مسارات-عمل-واقعية-للمطورين)** · **[ملخص الأوامر](#ملخص-أوامر-cli-والمسارات)** · **[الأمان والخصوصية](#ضمانات-الأمان-والخصوصية)** · **[English](README.md)**
+**[الحزمة على npm ↗](https://www.npmjs.com/package/veycraft)** · **[معاينة تفاعلية ↗](https://redasalem.github.io/veycraft/)** · **[التشغيل في 60 ثانية](#التشغيل-في-60-ثانية)** · **[المسارات](#3-مسارات-عمل-واقعية-للمطورين)** · **[ملخص الأوامر](#ملخص-أوامر-cli-والمسارات)** · **[الإعداد والمتصفح](#الإعداد-ومتطلبات-المتصفح)** · **[الأمان والقيود](#ضمانات-الأمان-والخصوصية)** · **[حل المشكلات والمساهمة](#حل-المشكلات-والمساهمة)** · **[English](README.md)**
 
 > *(سابقًا `job-hunter-os` — تحويلات GitHub، ومجلدات `~/.job-hunter-os` القديمة، وأوامر `job-hunter` و`job-hunter-os` ما زالت مدعومة بالكامل.)*
 
-![عرض طرفية متحرك لأداة Veycraft v2.9.0: فحص doctor وتوجيه route وبوابة الأمان pre-submit](assets/demo.svg)
+![عرض طرفية متحرك لأداة Veycraft v3.0.0: فحص doctor وتوجيه route وبوابة الأمان pre-submit](assets/demo.svg)
 
 ---
 
 ## التشغيل في 60 ثانية
 
-يتطلب **Node.js `>= 22.0.0`** (Windows وmacOS وLinux · `0` تبعيات تشغيل / `0` تبعيات تطوير · `WebSocket` مدمج لمحرك CDP الأصيل · Playwright وNotion MCP اختياريان تمامًا).
+**المتطلبات:** **Node.js `>= 22.0.0`** (Windows وmacOS وLinux · `0` تبعيات تشغيل / `0` تبعيات تطوير · `WebSocket` مدمج لمحرك CDP الأصيل). وجود Chrome أو Chromium أو Edge محليًا اختياري (لتوليد PDF والتعبئة الإرشادية عبر CDP على `127.0.0.1`)؛ وPlaywright وNotion MCP اختياريان تمامًا.
 
 <div dir="ltr" align="left">
 
@@ -34,27 +34,48 @@
 # 1. تهيئة مساحة العمل وربط محرّر الذكاء الاصطناعي بأمان دون حذف إعداداتك
 npx veycraft init
 
-# 2. معالج الإعداد في 60 ثانية (ينشئ ملخص context/brief.json بأقل من 400 توكن)
+# 2. معالج الإعداد في 60 ثانية (ينشئ ملخص context/brief.json خالٍ من PII بأقل من 400 توكن)
 npx veycraft onboard
 
-# 3. مسح خلاصات الوظائف والفريلانس (RSS/JSON) محليًا بصفر توكنز للـ LLM
+# 3. استخراج سيرتك الذاتية محليًا إلى resume-data.json (owner_verified: false حتى تؤكدها)
+npx veycraft resume extract ./path/to/your-cv.pdf --write
+
+# 4. مسح خلاصات الوظائف والفريلانس (RSS/JSON) محليًا بصفر توكنز للـ LLM
 npx veycraft feed-scan --all
 ```
 
 </div>
 
-لتشغيل الواجهة المحلية للقراءة فقط (`127.0.0.1`) أو ربط خادم MCP الأصيل ذي الـ 8 أدوات بأمر واحد:
+مثال عملي لمسار التقديم المحلي المتكامل (كل إرسال نهائي يتطلب موافقة بشرية صريحة):
 
 <div dir="ltr" align="left">
 
 ```bash
-npx veycraft ui                          # واجهة ويب محلية من 5 تبويبات (Kanban، التحليلات، الاستوديو، 56 مهارة)
+npx veycraft triage list                                   # استعراض الوظائف المقيّمة بعد إزالة التكرار
+npx veycraft triage shortlist <triage-id>                  # اختيار وظيفة للقائمة المختصرة
+npx veycraft triage prepare <triage-id> --pdf              # توليد حزمة CV مخصصة موثّقة بالحقائق
+npx veycraft triage review <triage-id> --mark-reviewed     # مراجعة السيرة المخصصة قبل تعبئة المتصفح
+npx veycraft assist <triage-id>                            # تعبئة الحقول المؤكدة والتوقف عند المراجعة الحية
+# راجع الحقول في Chrome، ثم اضغط Submit يدويًا أو أصدر رمز موافقة لمرة واحدة لهذا الطلب:
+npx veycraft cdp approve-submit --job-id <id> --company "<company>" --url "<url>" --selector "<sel>"
+npx veycraft receipt capture <triage-id> --user-submitted  # توثيق الإيصال ومزامنة السجل والفرز والواجهة
+npx veycraft followup list                                 # متابعة المواعيد محليًا (بدون إرسال تلقائي)
+```
+
+</div>
+
+لتشغيل لوحة التحكم المحلية (`127.0.0.1`) أو ربط خادم MCP الأصيل ذي الـ 8 أدوات بأمر واحد:
+
+<div dir="ltr" align="left">
+
+```bash
+npx veycraft ui                          # لوحة تحكم محلية على 127.0.0.1 (الملخص، الفرز، مراجعة ما قبل الإرسال، الإيصالات، المتابعات، 56 مهارة)
 npx veycraft sync-mcp --with-veycraft    # ربط خادم Veycraft MCP مع نسخ احتياطية .veycraft.bak تلقائيًا
 ```
 
 </div>
 
-| المسار السريع لـ CLI بصفر توكنز (`brief` · `feed-scan` · `batch-fill` · `eval`) | الواجهة المحلية للقراءة فقط (`127.0.0.1` · 5 تبويبات · 0 طلبات خارجية) |
+| المسار السريع لـ CLI بصفر توكنز (`brief` · `feed-scan` · `batch-fill` · `eval`) | لوحة التحكم المحلية (`127.0.0.1` · 0 طلبات خارجية) |
 |---|---|
 | ![عرض متحرك للمسار السريع في Veycraft CLI](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/cli-fast-path.gif) | ![عرض متحرك للواجهة المحلية Veycraft Web UI](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/ui-dashboard.gif) |
 
@@ -239,12 +260,24 @@ veycraft init --global --ide antigravity # ~/.gemini/antigravity/global_workflow
 
 ---
 
+## الإعداد ومتطلبات المتصفح
+
+- **حواجز الأمان ([`config/guardrails.yaml`](config/guardrails.yaml)):** تأتي مضبوطة افتراضيًا على `dry_run: true` و`approval_mode: approve_before_submit` مع حدود يومية وحدود منصات (`Workday` و`Taleo` = `0`) وساعات عمل. لا تحوّل إلى `dry_run: false` إلا بعد مراجعة مساحة العمل وتأكيد جميع حقائقك.
+- **ملفات المرشّح الخاصة (`context/` — محجوبة عن Git وnpm):**
+  - `context/resume-data.json`: يولّدها `veycraft resume extract --write` بقيمة `owner_verified: false` حتى تؤكد التواريخ والمسميات والمهارات بنفسك.
+  - `context/form-answers.yaml`: إجابات الأسئلة المتكررة وتصريح العمل والراتب؛ تتطلب `owner_verified: true` صراحةً قبل أن يملأ `veycraft assist` حقول الراتب أو الوضع القانوني.
+  - `context/preferences.yaml`: الأدوار المستهدفة ونمط العمل والحد الأدنى للراتب وقاعدة `follow_up_days` الاختيارية (لا يتم اختلاق أي تاريخ متابعة إذا كانت غير محددة).
+  - `context/brief.json`: ملخص خالٍ من PII بأقل من `400` توكن (`veycraft brief`).
+- **المتصفح ومحرك CDP المحلي (`127.0.0.1`):** يعمل مع أي متصفح Chrome أو Chromium أو Edge مثبت محليًا عبر ملف تعريف معزول في `workspace/.chrome-profile/`. سجّل الدخول مرة واحدة بخصوصية عبر `veycraft cdp login` (يفتح تبويبًا جديدًا دون إغلاق تبويباتك)، وانقل أي مجلد `browser-profile/` قديم عبر `veycraft cdp migrate-profile`، وافحص الجاهزية بـ `veycraft doctor` (للقراءة فقط افتراضيًا؛ أضف `--fix` عند الرغبة بالتصحيح التلقائي).
+
+---
+
 ## ضمانات الأمان والخصوصية
 
 يفصل Veycraft بوضوح بين **الإنفاذ الحتمي في الكود** و**قواعد عمل الوكيل** ([`docs/execution-safety.md`](docs/execution-safety.md) · [`SECURITY.md`](SECURITY.md)):
 
 - **0 / 0 تبعيات npm:** مبني بمكتبة Node.js القياسية فقط (`dependencies: {}`, `devDependencies: {}`) دون خوادم سحابية أو مفاتيح API خارجية.
-- **واجهة ويب محلية على `127.0.0.1` فقط:** لوحة قراءة فقط محمية بسياسات CSP صارمة وفحص `Host`/`Origin` دون أي طلبات خارجية.
+- **لوحة تحكم محلية على `127.0.0.1` فقط:** محمية بسياسات CSP صارمة وفحص `Host`/`Origin`/`Sec-Fetch-Site` لتحديث حالات الفرز والمتابعات محليًا فقط دون أي طلبات خارجية أو إرسال تلقائي.
 - **خادم MCP خالٍ من PII بـ 8 أدوات قراءة فقط:** اتصال `stdio` محلي بالكامل (`veycraft_doctor`، `veycraft_route`، `veycraft_audit`، `veycraft_verify`، `veycraft_pre_submit`، `veycraft_career_summary`، `veycraft_career_next`، `veycraft_get_skill`) وموارد `veycraft://` المسموحة.
 - **حماية SSRF مع تثبيت DNS (`SEC-01`) ومحلات محصّنة (`SEC-03`/`SEC-04`):** كل طلب وإعادة توجيه في `feed-scan` يفحص عناوين IP المحلولة ضد الشبكات الداخلية مع حد أقصى للحجم، مع حماية صارمة لـ ZIP/DOCX ومسارات العمل.
 - **الدفاع ضد حقن الأوامر وحقول الفخ (Honeypot):** تنقية أوصاف الوظائف وعروض الفريلانس من محارف BiDi/Unicode الخفية ومعاملتها كـ `UNTRUSTED_EXTERNAL_DATA` مع عزل حقول الـ honeypot وتركها فارغة تمامًا.
@@ -260,6 +293,23 @@ veycraft init --global --ide antigravity # ~/.gemini/antigravity/global_workflow
 ![بطاقة الإثبات القابلة لإعادة الإنتاج لمشروع Veycraft](assets/proof-card.svg)
 
 ---
+
+## حل المشكلات والمساهمة
+
+| المشكلة | الحل |
+|---|---|
+| **حجب النقر على Submit (`dry_run` أو `approval_required`)** | بوابة أمان مقصودة. راجع القراءة الحية لـ DOM، واضبط `dry_run: false` في `config/guardrails.yaml` عند الجاهزية، ثم أصدر رمز موافقة لمرة واحدة عبر `veycraft cdp approve-submit` (أو اضغط Submit يدويًا في Chrome). |
+| **ملف تعريف Chrome مقفل أو منفذ CDP مشغول** | شغّل `veycraft cdp close` أو `veycraft unlock` (يرفض إنهاء العمليات النشطة)؛ كما يختار `veycraft cdp` منفذًا بديلًا تلقائيًا إذا كان `9222` مشغولًا. |
+| **بوابة تسجيل دخول أو انتهاء الجلسة** | شغّل `veycraft cdp login` لفتح تبويب تسجيل دخول دون إغلاق تبويباتك داخل `workspace/.chrome-profile/`، وسجّل الدخول بخصوصية ثم استكمل العمل. |
+| **رفض ملف PDF ممسوح ضوئيًا (صور فقط)** | يحجب Veycraft الاستيراد الصامت الفارغ لملفات الصور. استخرج النص عبر OCR محلي أو مرّر ملف PDF نصي أو DOCX أو Markdown إلى `veycraft resume extract`. |
+| **توقف مزامنة الإيصال أو قفل السجل** | شغّل `veycraft receipt recover <triage-id>` لاستكمال المزامنة بأمان، أو `veycraft career lock-status` لفحص الأقفال والمعاملات العالقة. |
+
+### المساهمة والتطوير المحلي
+
+نرحّب بالمساهمات — راجع [`CONTRIBUTING.md`](CONTRIBUTING.md). يجب أن تحافظ كل طلبات الدمج (PRs) على:
+- **صفر تبعيات** (`dependencies: {}` و`devDependencies: {}` مع Node.js `>= 22.0.0`).
+- **صفر Autopilot وبوابة موافقة بشرية إلزامية لكل تقديم نهائي.**
+- **نجاح كامل حزمة التحقق المحلية** (`npm run test:unit && npm run prepublishOnly`).
 
 ## التحديث والإزالة والتطوير
 

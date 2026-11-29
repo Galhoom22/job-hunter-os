@@ -14,37 +14,54 @@ Cuts browser and context token usage by **85%–95%** via a local zero-token fas
 [![MIT License](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
 [![Veycraft MCP server](https://glama.ai/mcp/servers/redasalem/veycraft/badges/score.svg)](https://glama.ai/mcp/servers/redasalem/veycraft)
 
-**[Live on npm ↗](https://www.npmjs.com/package/veycraft)** · **[Interactive Demo ↗](https://redasalem.github.io/veycraft/)** · **[60-Second Quickstart](#60-second-quickstart)** · **[How It Works](#how-it-works)** · **[3 Workflows](#3-real-world-developer-workflows)** · **[CLI Cheat Sheet](#cli--slash-command-cheat-sheet)** · **[Security](#security--privacy-guarantees)** · **[العربية (RTL)](README.ar.md)**
+**[Live on npm ↗](https://www.npmjs.com/package/veycraft)** · **[Interactive Demo ↗](https://redasalem.github.io/veycraft/)** · **[60-Second Quickstart](#60-second-quickstart)** · **[Workflows](#3-real-world-developer-workflows)** · **[CLI Cheat Sheet](#cli--slash-command-cheat-sheet)** · **[Config &amp; Browser](#configuration--browser-requirements)** · **[Security &amp; Limitations](#security--privacy-guarantees)** · **[Troubleshooting](#troubleshooting--contributing)** · **[العربية (RTL)](README.ar.md)**
 
 > *(Formerly `job-hunter-os` — GitHub redirects, existing `~/.job-hunter-os` homes, and `job-hunter` / `job-hunter-os` CLI aliases remain supported.)*
 
-![Veycraft v2.9.0 animated terminal demo: doctor health check, intent routing, and deterministic pre-submit safety gate](assets/demo.svg)
+![Veycraft v3.0.0 animated terminal demo: doctor health check, intent routing, and deterministic pre-submit safety gate](assets/demo.svg)
 
 ---
 
 ## 60-Second Quickstart
 
-Requires **Node.js `>= 22.0.0`** (Windows, macOS, Linux · `0` runtime / `0` dev npm dependencies · built-in WebSocket for native CDP · Playwright & Notion MCP strictly optional).
+**Prerequisites:** **Node.js `>= 22.0.0`** (Windows, macOS, Linux · `0` runtime / `0` dev npm dependencies · built-in WebSocket for native CDP). Local Chrome, Chromium, or Edge is optional (used for PDF generation and native `127.0.0.1` CDP browser assistance); Playwright and Notion MCP are strictly optional.
 
 ```bash
 # 1. Initialize workspace & link your AI coding IDE non-destructively
 npx veycraft init
 
-# 2. Run the 60-second onboarding wizard (compiles < 400-token context/brief.json)
+# 2. Run the 60-second onboarding wizard (compiles < 400-token zero-PII context/brief.json)
 npx veycraft onboard
 
-# 3. Scan configured RSS/JSON job & freelance feeds locally at 0 LLM tokens
+# 3. Extract your existing CV locally into structured resume-data.json (owner_verified: false until confirmed)
+npx veycraft resume extract ./path/to/your-cv.pdf --write
+
+# 4. Scan configured RSS/JSON job & freelance feeds locally at 0 LLM tokens
 npx veycraft feed-scan --all
 ```
 
-Launch the read-only local Web UI (`127.0.0.1`) or wire the native 8-tool MCP server into your IDE in one line:
+Practical job-application pipeline (every final submission requires explicit human approval):
 
 ```bash
-npx veycraft ui                          # 5-tab local UI: Readiness, Kanban, Analytics, Studio, 56 Skills
+npx veycraft triage list                                # Inspect deduplicated, scored openings
+npx veycraft triage shortlist <triage-id>               # Shortlist a role
+npx veycraft triage prepare <triage-id> --pdf           # Generate fact-grounded tailored CV package
+npx veycraft triage review <triage-id> --mark-reviewed  # Confirm tailored CV before browser assist
+npx veycraft assist <triage-id>                         # Fill verified fields & stop at pre-submit read-back
+# Review in Chrome, then click Submit manually OR issue a one-time application-bound token:
+npx veycraft cdp approve-submit --job-id <id> --company "<company>" --url "<url>" --selector "<sel>"
+npx veycraft receipt capture <triage-id> --user-submitted  # Verify receipt & sync ledger/triage/UI
+npx veycraft followup list                                 # Track local follow-ups (zero auto-send)
+```
+
+Launch the local Mission Control UI (`127.0.0.1`) or wire the native 8-tool MCP server into your IDE in one line:
+
+```bash
+npx veycraft ui                          # Local 127.0.0.1 UI: Overview, Triage, Pre-Submit Review, Receipts, Follow-Ups, Skills
 npx veycraft sync-mcp --with-veycraft    # Safely registers Veycraft MCP with .veycraft.bak backups
 ```
 
-| Zero-Token CLI Fast-Path (`brief` · `feed-scan` · `batch-fill` · `eval`) | Read-Only Local Web UI (`127.0.0.1` · 5 Tabs · 0 External Requests) |
+| Zero-Token CLI Fast-Path (`brief` · `feed-scan` · `batch-fill` · `eval`) | Local Mission Control UI (`127.0.0.1` · 0 External Requests) |
 |---|---|
 | ![Veycraft CLI Fast-Path animated demo](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/cli-fast-path.gif) | ![Veycraft Local Web UI animated dashboard demo](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/ui-dashboard.gif) |
 
@@ -210,12 +227,24 @@ Manual `mcpServers` entry:
 
 ---
 
+## Configuration &amp; Browser Requirements
+
+- **Safety Guardrails ([`config/guardrails.yaml`](config/guardrails.yaml)):** Ships with `dry_run: true`, `approval_mode: approve_before_submit`, daily/warm-up caps, active-hours checks, and `max_per_platform: 0` for `Workday`/`Taleo`. Only switch `dry_run: false` after inspecting your prepared workspace and verifying all candidate facts.
+- **Private Candidate Context (`context/` — gitignored &amp; excluded from npm):**
+  - `context/resume-data.json`: Generated by `veycraft resume extract --write` with `owner_verified: false` until you confirm dates, titles, and skills.
+  - `context/form-answers.yaml`: Reusable screening, work-authorization, and salary answers; requires explicit `owner_verified: true` before `veycraft assist` will populate sensitive legal/salary fields.
+  - `context/preferences.yaml`: Target roles, work modes, currency/salary floor, and optional `follow_up_days` rule (suggested follow-up dates are never invented when omitted).
+  - `context/brief.json`: Auto-compiled `< 400`-token zero-PII summary (`veycraft brief`).
+- **Browser &amp; Native CDP (`127.0.0.1`):** Uses any local Chrome, Chromium, or Edge binary with an isolated canonical profile at `workspace/.chrome-profile/`. Sign in once privately via `veycraft cdp login` (opens a new tab without closing existing tabs), migrate legacy `browser-profile/` directories via `veycraft cdp migrate-profile`, and audit readiness safely with read-only `veycraft doctor` (add `--fix` only when you want auto-remediation).
+
+---
+
 ## Security &amp; Privacy Guarantees
 
 Veycraft separates **deterministic CLI enforcement** from **agent workflow guardrails** ([`docs/execution-safety.md`](docs/execution-safety.md) · [`SECURITY.md`](SECURITY.md)):
 
 - **0 / 0 npm dependencies:** Pure Node.js standard library (`dependencies: {}`, `devDependencies: {}`) — zero supply-chain bloat, zero hosted backend, zero external API keys required.
-- **127.0.0.1-only local Web UI:** Read-only offline dashboard bound strictly to loopback with strict CSP, `Host`/`Origin` validation, and zero external requests.
+- **127.0.0.1-only local Mission Control UI:** Loopback-bound offline dashboard with strict CSP, `Host`/`Origin`/`Sec-Fetch-Site` validation, local-only triage &amp; follow-up state updates, and zero external requests or auto-submissions.
 - **Zero-PII 8-tool MCP server:** Strictly offline read-only `stdio` contract (`veycraft_doctor`, `veycraft_route`, `veycraft_audit`, `veycraft_verify`, `veycraft_pre_submit`, `veycraft_career_summary`, `veycraft_career_next`, `veycraft_get_skill`) + allowlisted `veycraft://` resources.
 - **SSRF DNS-pinning (SEC-01) &amp; hardened parsers (SEC-03/SEC-04):** Every `feed-scan` fetch and redirect hop validates resolved IPs against private/loopback/link-local/CGNAT ranges with bounded `maxBytes` caps; ZIP/DOCX parsing and workspace paths fail closed.
 - **Prompt-injection &amp; honeypot defense:** External JDs and freelance listings are stripped of BiDi/invisible Unicode and quarantined as `UNTRUSTED_EXTERNAL_DATA`; hidden honeypot inputs are segregated and left strictly blank.
@@ -231,6 +260,23 @@ Veycraft separates **deterministic CLI enforcement** from **agent workflow guard
 ![Veycraft Reproducible Proof Card](assets/proof-card.svg)
 
 ---
+
+## Troubleshooting &amp; Contributing
+
+| Issue | Resolution |
+|---|---|
+| **Submit click blocked (`dry_run` or `approval_required`)** | Intentional safety gate. Inspect the live DOM read-back, confirm `dry_run: false` in `config/guardrails.yaml` when ready, and issue a fresh one-time token via `veycraft cdp approve-submit` (or click Submit directly in Chrome). |
+| **Chrome profile locked or CDP port busy** | Run `veycraft cdp close` or `veycraft unlock` (refuses active PIDs); `veycraft cdp` also auto-selects a free loopback port if `9222` is occupied. |
+| **Login wall or expired ATS session** | Run `veycraft cdp login` to open a non-destructive login tab in your isolated `workspace/.chrome-profile/`, sign in privately, then resume. |
+| **Scanned/image-only PDF CV rejected** | Veycraft blocks silent empty ingestion on image-only PDFs. Run local OCR or pass a text-based PDF, DOCX, or Markdown CV to `veycraft resume extract`. |
+| **Interrupted post-submit sync or ledger lock** | Run `veycraft receipt recover <triage-id>` for partial post-submit syncs, or `veycraft career lock-status` to inspect stale ledger locks/transactions. |
+
+### Contributing &amp; Local Development
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). All pull requests must preserve:
+- **Zero dependencies** (`dependencies: {}`, `devDependencies: {}`, Node.js `>= 22.0.0`).
+- **Zero Autopilot &amp; mandatory per-application human approval** before every final submission.
+- **Full local verification passing** (`npm run test:unit && npm run prepublishOnly`).
 
 ## Upgrade, Uninstall &amp; Development
 
