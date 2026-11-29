@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromeTestLock } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = [
@@ -2326,6 +2327,7 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
     });
   });
 
+  await withChromeTestLock('cdp-real-chrome-e2e', async () => {
   const wsDir = makeTempDir('veycraft-real-chrome-');
   let mockServer = null;
   let cdpPort = null;
@@ -2550,6 +2552,7 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
     await new Promise(r => setTimeout(r, 300));
     try { fs.rmSync(wsDir, { recursive: true, force: true }); } catch { /* ignore Windows lingering handle */ }
   }
+  });
 });
 
 test('21. P0 Security Remediation Round 2 Red-Team Suite: SEC-P0-01..06, SEC-P0-08 redirects, Approval UX fail-closed & cdp login fallback/conflict reporting', async () => {

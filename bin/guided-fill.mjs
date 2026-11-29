@@ -145,21 +145,25 @@ function parseProfileContactFields(profileText) {
     const m = profileText.match(re);
     return m ? cleanScalar(m[1], 160) : null;
   };
-  out.full_name = extractLine(/^\s*(?:Full\s+)?Name\s*:\s*(.+)$/im);
-  out.email = extractLine(/^\s*Email\s*:\s*([^\s,]+@[^\s,]+)$/im);
-  out.phone = extractLine(/^\s*(?:Phone|Mobile|Tel)\s*:\s*([+\d][\d\s().-]{6,})$/im);
-  out.location = extractLine(/^\s*(?:Location|City|Based\s+in)\s*:\s*(.+)$/im);
-  out.linkedin = extractLine(/^\s*LinkedIn\s*:\s*(https?:\/\/[^\s]+)$/im);
-  out.github = extractLine(/^\s*GitHub\s*:\s*(https?:\/\/[^\s]+)$/im);
-  out.portfolio = extractLine(/^\s*(?:Portfolio|Website)\s*:\s*(https?:\/\/[^\s]+)$/im);
+  const p = '^\\s*(?:[-*]\\s*)?(?:\\*\\*)?';
+  const s = '(?:\\*\\*)?\\s*:\\s*(?:\\*\\*)?';
+  out.full_name = extractLine(new RegExp(`${p}(?:Full\\s+)?Name${s}(.+)$`, 'im'));
+  out.email = extractLine(new RegExp(`${p}Email${s}([^\\s,*]+@[^\\s,*]+)`, 'im'));
+  out.phone = extractLine(new RegExp(`${p}(?:Phone|Mobile|Tel)${s}([+\\d][\\d\\s().-]{6,})`, 'im'));
+  out.location = extractLine(new RegExp(`${p}(?:Location|City|Based\\s+in)${s}(.+)$`, 'im'));
+  out.linkedin = extractLine(new RegExp(`${p}LinkedIn${s}(https?:\\/\\/[^\\s*]+)`, 'im'));
+  out.github = extractLine(new RegExp(`${p}GitHub${s}(https?:\\/\\/[^\\s*]+)`, 'im'));
+  out.portfolio = extractLine(new RegExp(`${p}(?:Portfolio|Website)${s}(https?:\\/\\/[^\\s*]+)`, 'im'));
 
   if (out.full_name) {
+    out.full_name = out.full_name.replace(/\*+$/g, '').trim();
     const parts = out.full_name.split(/\s+/).filter(Boolean);
     if (parts.length >= 2) {
       out.first_name = parts[0];
       out.last_name = parts.slice(1).join(' ');
     }
   }
+  if (out.location) out.location = out.location.replace(/\*+$/g, '').trim();
   return out;
 }
 
@@ -187,14 +191,43 @@ export function loadGuidedFillFacts(root, { home = os.homedir() } = {}) {
     } catch { /* ignore */ }
   }
 
-  const resumeVerified = Boolean(resumeData?.fact_provenance?.owner_verified === true);
+  const resumeVerified = Boolean(resumeData?.owner_verified === true || resumeData?.fact_provenance?.owner_verified === true);
   const answersVerified = Boolean(formAnswers.owner_verified === true);
   const resumeVerifLabel = resumeVerified ? 'verified' : 'inferred';
   const answersVerifLabel = answersVerified ? 'verified' : 'inferred';
 
-  // Extract latest experience and education safely from structured resume-data
-  const latestRole = Array.isArray(resumeData?.experience) && resumeData.experience.length > 0
-    ? resumeData.experience[0]
+  // Fall back to owner-verified structured resume-data contact fields when profile.md omits them
+  if (resumeVerified && isObj(resumeData)) {
+    if (!contact.first_name && typeof resumeData.first_name === 'string' && resumeData.first_name.trim()) {
+      contact.first_name = resumeData.first_name.trim();
+    }
+    if (!contact.last_name && typeof resumeData.last_name === 'string' && resumeData.last_name.trim()) {
+      contact.last_name = resumeData.last_name.trim();
+    }
+    if (!contact.full_name && contact.first_name && contact.last_name) {
+      contact.full_name = `${contact.first_name} ${contact.last_name}`.trim();
+    }
+    if (!contact.email && typeof resumeData.email === 'string' && resumeData.email.trim()) {
+      contact.email = resumeData.email.trim();
+    }
+    if (!contact.phone && typeof resumeData.phone_national === 'string' && resumeData.phone_national.trim()) {
+      contact.phone = [resumeData.phone_country_code, resumeData.phone_national].filter(Boolean).join(' ').trim();
+    }
+    if (!contact.location && typeof resumeData.city_autocomplete === 'string' && resumeData.city_autocomplete.trim()) {
+      contact.location = resumeData.city_autocomplete.trim();
+    }
+  }
+
+  // Extract latest experience and education safely from structured resume-data (canonical work_history + legacy experience)
+  const rawWorkList = Array.isArray(resumeData?.work_history) && resumeData.work_history.length > 0
+    ? resumeData.work_history
+    : (Array.isArray(resumeData?.experience) ? resumeData.experience : []);
+  const latestRoleRaw = rawWorkList.length > 0 ? rawWorkList[0] : null;
+  const latestRole = latestRoleRaw
+    ? {
+      ...latestRoleRaw,
+      company: latestRoleRaw.employer || latestRoleRaw.company || null,
+    }
     : null;
   const topEdu = Array.isArray(resumeData?.education) && resumeData.education.length > 0
     ? resumeData.education[0]

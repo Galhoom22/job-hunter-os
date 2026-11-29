@@ -187,7 +187,7 @@ export function loadGroundedCandidateSource(root, { home = os.homedir() } = {}) 
   }
 
   const candidateMatchCtx = loadCandidateMatchContext(resolvedRoot, { resumeData, home });
-  const ownerVerified = Boolean(resumeData.fact_provenance?.owner_verified === true);
+  const ownerVerified = Boolean(resumeData.owner_verified === true || resumeData.fact_provenance?.owner_verified === true);
 
   return {
     resume_data: resumeData,
@@ -377,12 +377,14 @@ export function buildTailoredCvDraft({
 
   // 3. Work Experience: preserve EXACT employers, titles, dates; reorder bullets by JD relevance only
   const roleKeywords = extractRoleKeywords(job);
-  const rawExperience = Array.isArray(rd.experience) ? rd.experience : [];
+  const rawExperience = Array.isArray(rd.work_history) && rd.work_history.length > 0
+    ? rd.work_history
+    : (Array.isArray(rd.experience) ? rd.experience : []);
   const tailoredExperience = rawExperience.map((role, rIdx) => {
     const title = sanitizeResumeProse(stripPrivatePiiForReport(role.title || 'Role'));
-    const company = sanitizeResumeProse(stripPrivatePiiForReport(role.company || 'Company'));
+    const company = sanitizeResumeProse(stripPrivatePiiForReport(role.employer || role.company || 'Company'));
     const startDate = String(role.start_date || '').trim();
-    const endDate = role.is_current ? 'Present' : String(role.end_date || '').trim();
+    const endDate = (role.current || role.is_current) ? 'Present' : String(role.end_date || '').trim();
     const dateRange = [startDate, endDate].filter(Boolean).join(' - ') || 'Dates unverified';
 
     const origBullets = (Array.isArray(role.bullets) ? role.bullets : [])
@@ -448,7 +450,9 @@ export function buildTailoredCvDraft({
 
   // 6. Explicit 4-Category Provenance Breakdown
   const verifiedFactsList = [
-    ...(Array.isArray(rd.fact_provenance?.verified_facts) ? rd.fact_provenance.verified_facts : []),
+    ...(Array.isArray(rd.fact_provenance?.verified_facts)
+      ? rd.fact_provenance.verified_facts.map(f => (typeof f === 'string' ? f : (f?.claim ? `${f.claim}${f.source ? ` [${f.source}]` : ''}` : ''))).filter(Boolean)
+      : []),
     `Verified skills (${prioritizedSkills.length}): ${prioritizedSkills.map(s => s.original).join(', ') || 'none'}`,
     ...tailoredExperience.map(e => `Role: ${e.title} at ${e.company} (${e.date_range})`),
     ...tailoredEducation.map(ed => `Education: ${[ed.degree, ed.institution, ed.end_date].filter(Boolean).join(', ')}`),

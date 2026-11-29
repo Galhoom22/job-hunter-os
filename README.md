@@ -116,10 +116,15 @@ flowchart LR
 
 ## 3 Real-World Developer Workflows
 
-### 1. Job Hunting &amp; Truthful ATS Tailoring
-- **Commands:** `npx veycraft feed-scan --all` · `/quick-tailor` · `/tailor-cv` · `/apply-url <url>` · `/daily-run`
-- Scans public RSS/JSON boards locally with `Fit Score (0–100)`, tailors single-column `HTML` + `TXT` + Word-compatible `.doc` resumes (never fake `.docx`), produces an **Evidence Map** + 4-bucket **ATS Keyword Heatmap**, isolates missing skills under **True Gaps**, and pauses at a Live DOM Read-Back Table ahead of explicit human `APPROVE`.
-- **ATS Scope &amp; Account-Portal Boundary:** Supported boards &amp; public ATS forms (`LinkedIn`, `Greenhouse`, `Lever`, `Ashby`, `SmartRecruiters`, `Wellfound`, `Wuzzuf`, etc.) automate form preparation ahead of `APPROVE`. Per-employer account portals (`Workday`, `Taleo`) are intentionally set to `max_per_platform: 0` in [`config/guardrails.yaml`](config/guardrails.yaml) to protect candidate accounts and hand off via a 30-second ready-to-upload package (verified PDF + pre-computed screening answers).
+### 1. Job Hunting, Truthful Tailoring, Guided Fill &amp; Receipt Tracking
+- **Commands:** `veycraft resume extract` · `veycraft match` · `veycraft feed-scan --all` · `veycraft triage` · `veycraft assist` · `veycraft cdp approve-submit` · `veycraft receipt` · `veycraft followup` *(plus slash workflows `/quick-tailor`, `/tailor-cv`, `/apply-url <url>`, `/daily-run`)*
+- **End-to-End Local Pipeline:**
+  1. **Resume Ingestion:** `veycraft resume extract <cv.pdf|docx|md|txt|html> --write` parses local CVs into schema-validated `context/resume-data.json` (`owner_verified: false` until you explicitly confirm) and `< 400`-token zero-PII `context/brief.json` without modifying your original CV.
+  2. **Structured Matching &amp; Triage:** `veycraft match` and `veycraft feed-scan --all` score jobs deterministically (separating required vs. preferred skills, avoiding substring false positives, and isolating missing gaps) and deduplicate across feeds in `veycraft triage` (`list`, `shortlist`, `reject`, `reset`).
+  3. **Job-Specific CV Preparation &amp; Review:** `veycraft triage prepare <id> [--pdf]` generates a fact-grounded per-job package (`resume.md`, `resume.html`, optional `resume.pdf`, `change-report.md`, `missing-info-checklist.md`) requiring explicit user review (`veycraft triage review <id> --mark-reviewed`) before browser filling.
+  4. **Guided Browser Form-Fill &amp; Pre-Submit Review:** `veycraft assist <id>` verifies page/job identity, fills supported fields strictly from verified facts, attaches the reviewed job-specific CV, leaves unknown questions and password/honeypot fields untouched, runs live DOM read-back verification, and **always stops before final submission**.
+  5. **Explicit Per-Application Human Approval &amp; Receipt Sync:** Autopilot is out of scope. Final submission always requires fresh, one-time human approval bound to the exact job and live form SHA-256 (`veycraft cdp approve-submit` -> `veycraft cdp click <sel> --approval-token <token>`, or manual click in Chrome). Afterward, `veycraft receipt capture <id> --user-submitted` observes confirmation evidence (`submitted_confirmed`, `submitted_unconfirmed`, `submission_failed`, `submission_uncertain`), syncs `logs/applications-log.json`, triage, and Mission Control, and `veycraft followup` tracks local follow-up state without ever inventing dates or sending external messages.
+- **ATS Scope &amp; Account-Portal Boundary:** Supported boards &amp; public ATS forms (`LinkedIn`, `Greenhouse`, `Lever`, `Ashby`, `SmartRecruiters`, `Wellfound`, `Wuzzuf`, etc.) automate non-submitting form preparation ahead of explicit human approval. Per-employer account portals (`Workday`, `Taleo`) are intentionally set to `max_per_platform: 0` in [`config/guardrails.yaml`](config/guardrails.yaml) to protect candidate accounts and hand off via a ready-to-upload local package.
 
 ### 2. Global Freelancing via Real Browser
 - **Commands:** `/freelance-service` ([Skill 55](skills/55-freelance-profile-and-service-publisher.md)) · `/freelance-bid` ([Skill 56](skills/56-freelance-offer-radar-and-batch-bidder.md))
@@ -141,14 +146,20 @@ Full catalogs: **[56-Skill Catalog](docs/SKILL_CATALOG.md)** · **[Chat &amp; Sl
 |---|---|
 | `veycraft init [--global] [--ide <auto\|all\|name>]` | Non-destructively scaffolds workspace (`~/.veycraft` or local) and links detected IDE skills/rules/MCP |
 | `veycraft onboard [--non-interactive \| --stdin]` | 60-second setup wizard creating verified `context/` files + `< 400`-token `context/brief.json` |
+| `veycraft resume <extract\|validate> <file> [--write] [--json]` | Local PDF/DOCX/MD/TXT/HTML structured resume extraction (`owner_verified: false` until confirmed) &amp; schema validation |
+| `veycraft match <jd.txt\|jd.md\|job.json> [--json]` | Deterministic candidate-to-job matching with required/preferred skills, deal-breakers, and provenance |
+| `veycraft feed-scan --all [--json]` | Scans configured RSS/Atom/JSON feeds (`max 4` concurrent, SSRF-safe) → `logs/radar/YYYY-MM-DD.md` + triage store |
+| `veycraft triage <list\|show\|shortlist\|reject\|reset\|prepare\|package\|review>` | Unified job deduplication, persistent decisions, tailored CV preparation packages &amp; explicit user review |
+| `veycraft assist <triage-id> [--port 9222] [--set "<k>=<v>"] [--review-only]` | Guided non-submitting browser form-fill from verified facts, live DOM read-back &amp; pre-submit review (never submits) |
+| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload\|approve-submit>` | Native `127.0.0.1` zero-dependency Chrome CDP engine with mandatory per-application `approve-submit` gate |
+| `veycraft receipt <capture\|status\|recover> <id> [--user-submitted] [--json]` | Read-only post-submit receipt capture, strict outcome classification, 4-way lifecycle sync &amp; crash recovery |
+| `veycraft followup <list\|update> [id] [--status <st>] [--date YYYY-MM-DD]` | Local follow-up tracking (respects user-configured `follow_up_days`; never invents dates or auto-sends) |
 | `veycraft brief [--refresh] [--ensure-baseline-pdf] [--json]` | Compiles/reads cached zero-PII brief (`mtimeMs + sha256`), caches baseline PDF CV &amp; CV strategy thresholds |
-| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload>` | Native `127.0.0.1` zero-dependency Chrome CDP engine (single-shot `fill-many`, `wait`, `iframes` &amp; programmatic `Submit` gate) |
-| `veycraft feed-scan --all [--json]` | Scans configured RSS/Atom/JSON feeds (`max 4` concurrent, SSRF-safe) → `logs/radar/YYYY-MM-DD.md` |
 | `veycraft browser-script distill-feed\|distill-form\|batch-fill` | Emits zero-interpolation DOM extraction or non-submitting batch-fill JS payloads |
-| `veycraft ui [--port <n>] [--no-open]` | Launches read-only `127.0.0.1` Web UI (Overview, Kanban, Analytics, Studio, 56 Skills) |
+| `veycraft ui [--port <n>] [--no-open]` | Launches local `127.0.0.1` Mission Control UI (Overview, Triage, Pre-Submit Review, Receipts, Follow-Ups, Skills) |
 | `veycraft mcp [--global]` | Starts zero-dependency `stdio` MCP server (`8` read-only offline tools + `veycraft://` resources) |
 | `veycraft doctor [--global] [--strict] [--json]` | Verifies Node runtime, provenance, 56 skills, 5 gates, PII pre-commit hook &amp; MCP configs |
-| `veycraft eval [--baseline \| --journeys]` | Runs deterministic `20/20` eval assertions and `133/133` synthetic task-journey suites |
+| `veycraft eval [--baseline \| --journeys]` | Runs deterministic `20/20` eval assertions and the synthetic task-journey test matrix |
 | `veycraft route` / `audit` / `verify` / `pre-submit` | Routes natural-language intents, audits CVs offline, verifies outputs, and enforces caps/anti-slop |
 
 <details>
@@ -226,7 +237,7 @@ npm update -g veycraft && veycraft update --global
 # Uninstall CLI only (keeps ~/.veycraft data intact)
 npm uninstall -g veycraft
 
-# Local verification suite (20/20 evals · 133/133 journeys · 144/144 unit tests + pack:check)
+# Local verification suite (syntax checks, 20/20 evals, journey & unit tests + pack:check)
 npm run prepublishOnly
 ```
 

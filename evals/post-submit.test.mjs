@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromeTestLock, launchIsolatedHeadlessChrome } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_DIR = path.join(LOCAL_ROOT, 'bin');
@@ -445,75 +446,56 @@ test('4. Real local mock browser E2E: captures confirmed receipt via headless Ch
   const mockPort = mockServer.address().port;
   const jobUrl = `http://127.0.0.1:${mockPort}/jobs/acmecloud/senior-backend`;
   const confirmUrl = `http://127.0.0.1:${mockPort}/jobs/acmecloud/senior-backend/confirmation`;
-  const cdpPort = await getFreePort();
-  const headlessProfile = path.join(ws, 'workspace', '.chrome-profile');
-  fs.mkdirSync(headlessProfile, { recursive: true });
 
-  const chromeProc = spawn(
-    browserBin,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--remote-debugging-address=127.0.0.1',
-      `--remote-debugging-port=${cdpPort}`,
-      `--user-data-dir=${headlessProfile}`,
-      'about:blank',
-    ],
-    { stdio: 'ignore', windowsHide: true },
-  );
+  await withChromeTestLock('post-submit-e2e', async () => {
+    const chrome = await launchIsolatedHeadlessChrome({
+      browserBin,
+      profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+      closeCdpBrowserImpl: closeCdpBrowser,
+      root: ws,
+      home: fakeHome,
+    });
+    const cdpPort = chrome.port;
 
-  const deadline = Date.now() + 10000;
-  let ready = false;
-  while (Date.now() < deadline) {
     try {
-      const probe = await rawHttpRequest(cdpPort, '/json/version');
-      if (probe.status === 200) { ready = true; break; }
-    } catch { /* retry */ }
-    await new Promise(r => setTimeout(r, 100));
-  }
-  assert.equal(ready, true, 'Headless Chrome CDP failed to start');
+      const { triageId } = setupPreparedJob(ws, { company: 'Acme Cloud', url: jobUrl });
 
-  t.after(async () => {
-    await closeCdpBrowser({ root: ws, port: cdpPort, portExplicit: true, home: fakeHome }).catch(() => {});
-    try { if (chromeProc.exitCode === null) chromeProc.kill(); } catch { /* ignore */ }
-    await new Promise((resolve) => mockServer.close(() => resolve()));
-    try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
-    try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+      // Verify P0 approval gate STILL blocks clicking Submit on the form page before user submits
+      await runCdpCli(ws, ['open', jobUrl, '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome, allowLoopbackNav: true });
+      const blockedSubmit = await runCdpCli(ws, ['click', '#submit_app', '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome });
+      assert.notEqual(blockedSubmit.exitCode, 0);
+      assert.equal(postHits, 0);
+
+      // Simulate user completing explicit submission -> browser lands on confirmation page -> capture receipt via live CDP!
+      await runCdpCli(ws, ['open', confirmUrl, '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome, allowLoopbackNav: true });
+      const captured = await capturePostSubmitReceipt(ws, {
+        id: triageId,
+        port: cdpPort,
+        allowLoopback: true,
+        userSubmitted: true,
+      }, { home: fakeHome });
+
+      assert.equal(captured.ok, true, captured.reason || JSON.stringify(captured));
+      assert.equal(captured.outcome, 'submitted_confirmed');
+      assert.equal(captured.confirmed, true);
+      assert.equal(captured.receipt.confirmation_reference, 'ACME-98421');
+      assert.equal(captured.ledger_status, 'applied');
+      assert.equal(captured.submission_authorized, false);
+      assert.equal(captured.auto_submit, false);
+      assert.equal(postHits, 0, 'Receipt capture must NEVER submit any form');
+
+      // Verify stored receipt redacted both private email and bearer token!
+      const storedRaw = fs.readFileSync(path.join(ws, captured.receipt_path), 'utf8');
+      assert.equal(storedRaw.includes('secret-owner@private.example'), false);
+      assert.equal(storedRaw.includes('sk_live_1234567890abcdef123456'), false);
+      assert.equal(captured.follow_up.follow_up_date_source, 'user_rule_preferences');
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+      try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+      try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
   });
-
-  const { triageId } = setupPreparedJob(ws, { company: 'Acme Cloud', url: jobUrl });
-
-  // Verify P0 approval gate STILL blocks clicking Submit on the form page before user submits
-  await runCdpCli(ws, ['open', jobUrl, '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome, allowLoopbackNav: true });
-  const blockedSubmit = await runCdpCli(ws, ['click', '#submit_app', '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome });
-  assert.notEqual(blockedSubmit.exitCode, 0);
-  assert.equal(postHits, 0);
-
-  // Simulate user completing explicit submission -> browser lands on confirmation page -> capture receipt via live CDP!
-  await runCdpCli(ws, ['open', confirmUrl, '--port', String(cdpPort), '--no-launch', '--json'], { home: fakeHome, allowLoopbackNav: true });
-  const captured = await capturePostSubmitReceipt(ws, {
-    id: triageId,
-    port: cdpPort,
-    allowLoopback: true,
-    userSubmitted: true,
-  }, { home: fakeHome });
-
-  assert.equal(captured.ok, true, captured.reason || JSON.stringify(captured));
-  assert.equal(captured.outcome, 'submitted_confirmed');
-  assert.equal(captured.confirmed, true);
-  assert.equal(captured.receipt.confirmation_reference, 'ACME-98421');
-  assert.equal(captured.ledger_status, 'applied');
-  assert.equal(captured.submission_authorized, false);
-  assert.equal(captured.auto_submit, false);
-  assert.equal(postHits, 0, 'Receipt capture must NEVER submit any form');
-
-  // Verify stored receipt redacted both private email and bearer token!
-  const storedRaw = fs.readFileSync(path.join(ws, captured.receipt_path), 'utf8');
-  assert.equal(storedRaw.includes('secret-owner@private.example'), false);
-  assert.equal(storedRaw.includes('sk_live_1234567890abcdef123456'), false);
-  assert.equal(captured.follow_up.follow_up_date_source, 'user_rule_preferences');
 });
 
 test('5. Mission Control lifecycle analytics & CLI `veycraft receipt` / `veycraft followup` report accurate PII-free metrics and enforce security guards', async (t) => {

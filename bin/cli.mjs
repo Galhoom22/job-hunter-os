@@ -2046,7 +2046,7 @@ Legacy CLI aliases \`job-hunter\` and \`job-hunter-os\` remain supported for bac
 Quick Start:
   veycraft doctor [--json] [--fix]                 Fast (<1s) pre-flight check & auto-fix: context/, brief, Headless Chrome/Edge PDF & chrome-devtools-mcp
   veycraft init [--global | -g] [--ide <name>]     Scaffold agent home & sync AI IDE skills/MCP (non-destructive)
-  veycraft ui [--port <n>] [--no-open] [--workspace <dir> | -g] Launch local read-only Web UI on 127.0.0.1
+  veycraft ui [--port <n>] [--no-open] [--workspace <dir> | -g] Launch local 127.0.0.1 Mission Control UI (Overview, Triage, Pre-Submit Review, Receipts, Follow-Ups, Skills)
   veycraft route "<request>" [--json]              Route natural-language career task to minimal skills
   veycraft audit <cv.pdf|docx|md|txt|html|doc> [--share] Instant offline CV hygiene audit + PII-safe scorecard
   veycraft resume <extract|validate> <file> [--write] [--json] Local PDF/DOCX/MD/TXT/HTML structured resume extraction & schema validation
@@ -2089,6 +2089,7 @@ Workspace & Maintenance Commands:
   veycraft update [--global | -g] [--ide <name>]   Verify SSH signature & refresh playbooks (preserves user data)
 
 Info & Safety:
+  Approval Policy: No Autopilot. Every final job application submission requires fresh per-application human approval (\`veycraft cdp approve-submit\` or manual click in Chrome).
   veycraft --version | -v [--json]                 Print version & canonical creator attribution
   veycraft --help | -h                             Show this help message (safe, read-only)
   Uninstall CLI only (preserves ~/.veycraft data): npm uninstall -g veycraft`);

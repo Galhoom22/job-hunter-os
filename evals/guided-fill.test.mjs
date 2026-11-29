@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromeTestLock, launchIsolatedHeadlessChrome } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_DIR = path.join(LOCAL_ROOT, 'bin');
@@ -509,101 +510,112 @@ test('4. Real local mock browser E2E: fills verified fields, attaches reviewed P
   await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const mockPort = mockServer.address().port;
   const mockAppUrl = `http://127.0.0.1:${mockPort}/jobs/acmecloud/senior-backend-engineer`;
-  const cdpPort = await getFreePort();
 
-  t.after(async () => {
-    await closeCdpBrowser({ root: ws, port: cdpPort, portExplicit: true, home: fakeHome }).catch(() => { });
-    await new Promise((resolve) => mockServer.close(() => resolve()));
-    try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore transient Windows Chrome profile handle release */ }
-    try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+  await withChromeTestLock('guided-fill-e2e', async () => {
+    const chrome = await launchIsolatedHeadlessChrome({
+      browserBin,
+      profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+      closeCdpBrowserImpl: closeCdpBrowser,
+      root: ws,
+      home: fakeHome,
+    });
+    const cdpPort = chrome.port;
+
+    try {
+      const { triageId } = setupReviewedJob(ws, {
+        company: 'Acme Cloud',
+        title: 'Senior Backend Engineer',
+        url: mockAppUrl,
+        withPdf: true,
+      });
+
+      // 1. Open mock job application page in isolated headless Chrome CDP
+      const openRes = await runCdpCli(ws, [
+        'open', mockAppUrl,
+        '--port', String(cdpPort),
+        '--no-launch',
+        '--json',
+      ], { home: fakeHome, allowLoopbackNav: true });
+      assert.equal(openRes.exitCode, 0, openRes.lines?.join('\n'));
+
+      // 2. Run Guided Form-Fill against the real Chrome CDP tab
+      const fillRes = await runGuidedFormFill(ws, {
+        id: triageId,
+        port: cdpPort,
+        allowLoopback: true,
+      }, { home: fakeHome });
+
+      assert.equal(fillRes.ok, true, fillRes.reason || JSON.stringify(fillRes));
+      assert.equal(fillRes.status, 'filled_pending_review');
+      assert.equal(fillRes.submission_authorized, false);
+      assert.equal(fillRes.auto_submit, false);
+      assert.equal(fillRes.submitted, false);
+      assert.equal(serverSubmissions, 0, 'Mock server must NEVER receive a form submission');
+
+      const rv = fillRes.review;
+      assert.equal(rv.mismatches.length, 0, `Expected 0 read-back mismatches, got: ${JSON.stringify(rv.mismatches)}`);
+      assert.equal(rv.attached_cv.filename, 'resume.pdf');
+      assert.equal(rv.attached_cv.verified_in_dom, true, 'Uploaded reviewed resume.pdf must be verified in live DOM');
+
+      const bySel = Object.fromEntries(rv.populated_fields.map(f => [f.selector, f]));
+      assert.equal(bySel['#full_name'].read_back_value, 'Nadia Mansour');
+      assert.equal(bySel['#email'].read_back_value, 'nadia.mansour@example.org');
+      assert.equal(bySel['#linkedin'].read_back_value, 'https://linkedin.com/in/nadia-mansour');
+      assert.equal(bySel['#current_company'].read_back_value, 'PayFlow');
+      assert.equal(bySel['#sponsorship'].read_back_value, 'No');
+      assert.equal(bySel['#salary'].read_back_value, '120000');
+
+      // Unknown custom question stayed strictly blank
+      assert.ok(rv.unanswered_questions.some(q => q.selector === '#custom_motivation'));
+
+      // Confirm live DOM submit counter is strictly "0" (Submit button never clicked, Enter never submitted)
+      const submitCountEval = await runCdpCli(ws, [
+        'eval', "document.querySelector('#submit_counter')?.textContent",
+        '--port', String(cdpPort),
+        '--no-launch',
+        '--json',
+      ], { home: fakeHome });
+      assert.equal(submitCountEval.exitCode, 0, submitCountEval.lines?.join('\n'));
+      assert.equal(String(submitCountEval.data.result).trim(), '0', 'Form submit event must NEVER fire during guided fill');
+
+      // Confirm honeypot and password fields stayed strictly blank in live DOM
+      const hpEval = await runCdpCli(ws, [
+        'eval', "document.querySelector('#website_url_honeypot')?.value",
+        '--port', String(cdpPort),
+        '--no-launch',
+        '--json',
+      ], { home: fakeHome });
+      assert.equal(hpEval.exitCode, 0);
+      assert.equal(String(hpEval.data.result || ''), '', 'Honeypot field must remain strictly blank');
+
+      // Confirm P0 per-application human approval gate STILL blocks clicking #submit_app without an explicit approval token!
+      const blockedDryRun = await runCdpCli(ws, [
+        'click', '#submit_app',
+        '--port', String(cdpPort),
+        '--no-launch',
+        '--json',
+      ], { home: fakeHome });
+      assert.notEqual(blockedDryRun.exitCode, 0, 'Final submit click under dry_run MUST remain blocked');
+      assert.equal(blockedDryRun.data.blocked_by, 'dry_run');
+
+      // Even when dry_run is disabled, clicking #submit_app without a per-application approval token MUST still fail closed!
+      const grPath = path.join(ws, 'config', 'guardrails.yaml');
+      fs.writeFileSync(grPath, fs.readFileSync(grPath, 'utf8').replace(/^dry_run:\s*true/im, 'dry_run: false'), 'utf8');
+      const blockedClick = await runCdpCli(ws, [
+        'click', '#submit_app',
+        '--port', String(cdpPort),
+        '--no-launch',
+        '--json',
+      ], { home: fakeHome });
+      assert.notEqual(blockedClick.exitCode, 0, 'Final submit click without per-application approval token MUST remain blocked');
+      assert.match(String(blockedClick.data.blocked_by || ''), /approval|submit/i);
+    } finally {
+      await chrome.close();
+      await new Promise((resolve) => mockServer.close(() => resolve()));
+      try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore transient Windows Chrome profile handle release */ }
+      try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
   });
-
-  const { triageId } = setupReviewedJob(ws, {
-    company: 'Acme Cloud',
-    title: 'Senior Backend Engineer',
-    url: mockAppUrl,
-    withPdf: true,
-  });
-
-  // 1. Open mock job application page in real isolated Chrome CDP
-  const openRes = await runCdpCli(ws, [
-    'open', mockAppUrl,
-    '--port', String(cdpPort),
-    '--json',
-  ], { home: fakeHome, allowLoopbackNav: true });
-  assert.equal(openRes.exitCode, 0, openRes.lines?.join('\n'));
-
-  // 2. Run Guided Form-Fill against the real Chrome CDP tab
-  const fillRes = await runGuidedFormFill(ws, {
-    id: triageId,
-    port: cdpPort,
-    allowLoopback: true,
-  }, { home: fakeHome });
-
-  assert.equal(fillRes.ok, true, fillRes.reason || JSON.stringify(fillRes));
-  assert.equal(fillRes.status, 'filled_pending_review');
-  assert.equal(fillRes.submission_authorized, false);
-  assert.equal(fillRes.auto_submit, false);
-  assert.equal(fillRes.submitted, false);
-  assert.equal(serverSubmissions, 0, 'Mock server must NEVER receive a form submission');
-
-  const rv = fillRes.review;
-  assert.equal(rv.mismatches.length, 0, `Expected 0 read-back mismatches, got: ${JSON.stringify(rv.mismatches)}`);
-  assert.equal(rv.attached_cv.filename, 'resume.pdf');
-  assert.equal(rv.attached_cv.verified_in_dom, true, 'Uploaded reviewed resume.pdf must be verified in live DOM');
-
-  const bySel = Object.fromEntries(rv.populated_fields.map(f => [f.selector, f]));
-  assert.equal(bySel['#full_name'].read_back_value, 'Nadia Mansour');
-  assert.equal(bySel['#email'].read_back_value, 'nadia.mansour@example.org');
-  assert.equal(bySel['#linkedin'].read_back_value, 'https://linkedin.com/in/nadia-mansour');
-  assert.equal(bySel['#current_company'].read_back_value, 'PayFlow');
-  assert.equal(bySel['#sponsorship'].read_back_value, 'No');
-  assert.equal(bySel['#salary'].read_back_value, '120000');
-
-  // Unknown custom question stayed strictly blank
-  assert.ok(rv.unanswered_questions.some(q => q.selector === '#custom_motivation'));
-
-  // Confirm live DOM submit counter is strictly "0" (Submit button never clicked, Enter never submitted)
-  const submitCountEval = await runCdpCli(ws, [
-    'eval', "document.querySelector('#submit_counter')?.textContent",
-    '--port', String(cdpPort),
-    '--no-launch',
-    '--json',
-  ], { home: fakeHome });
-  assert.equal(submitCountEval.exitCode, 0, submitCountEval.lines?.join('\n'));
-  assert.equal(String(submitCountEval.data.result).trim(), '0', 'Form submit event must NEVER fire during guided fill');
-
-  // Confirm honeypot and password fields stayed strictly blank in live DOM
-  const hpEval = await runCdpCli(ws, [
-    'eval', "document.querySelector('#website_url_honeypot')?.value",
-    '--port', String(cdpPort),
-    '--no-launch',
-    '--json',
-  ], { home: fakeHome });
-  assert.equal(hpEval.exitCode, 0);
-  assert.equal(String(hpEval.data.result || ''), '', 'Honeypot field must remain strictly blank');
-
-  // Confirm P0 per-application human approval gate STILL blocks clicking #submit_app without an explicit approval token!
-  const blockedDryRun = await runCdpCli(ws, [
-    'click', '#submit_app',
-    '--port', String(cdpPort),
-    '--no-launch',
-    '--json',
-  ], { home: fakeHome });
-  assert.notEqual(blockedDryRun.exitCode, 0, 'Final submit click under dry_run MUST remain blocked');
-  assert.equal(blockedDryRun.data.blocked_by, 'dry_run');
-
-  // Even when dry_run is disabled, clicking #submit_app without a per-application approval token MUST still fail closed!
-  const grPath = path.join(ws, 'config', 'guardrails.yaml');
-  fs.writeFileSync(grPath, fs.readFileSync(grPath, 'utf8').replace(/^dry_run:\s*true/im, 'dry_run: false'), 'utf8');
-  const blockedClick = await runCdpCli(ws, [
-    'click', '#submit_app',
-    '--port', String(cdpPort),
-    '--no-launch',
-    '--json',
-  ], { home: fakeHome });
-  assert.notEqual(blockedClick.exitCode, 0, 'Final submit click without per-application approval token MUST remain blocked');
-  assert.match(String(blockedClick.data.blocked_by || ''), /approval|submit/i);
 });
 
 test('5. Mission Control UI endpoints & CLI `veycraft assist --review-only` expose Guided Pre-Submit Review safely', async (t) => {
