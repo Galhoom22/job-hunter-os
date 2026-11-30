@@ -59,6 +59,14 @@ const {
   validateUploadTriggerTarget,
   evaluateCdpSubmitGuard,
   parseFillManyInput,
+  CDP_ERROR_CODES,
+  UPLOAD_STATES,
+  classifyCdpError,
+  isFileAcceptedByAcceptAttr,
+  evaluateUploadVerificationState,
+  readRecordedCdpSession,
+  writeRecordedCdpSession,
+  reconnectCdpTarget,
   ensureCdpChrome,
   runCdpCli,
 } = await import(pathToFileURL(path.join(BIN_DIR, 'cdp-ops.mjs')).href);
@@ -982,6 +990,8 @@ test('12. cdp upload --trigger and button auto-fallback intercept Page.fileChoos
       throw new Error(`Unexpected path ${endpointPath}`);
     };
 
+    const pdfBytes = fs.statSync(pdfPath).size;
+    let simulateUnconfirmed = false;
     const recordedMethods = [];
     const interceptStates = [];
     let setFilesParams = null;
@@ -1023,6 +1033,28 @@ test('12. cdp upload --trigger and button auto-fallback intercept Page.fileChoos
         }, 10);
         return;
       }
+      if (req.method === 'Runtime.evaluate') {
+        sock.receive({
+          id: req.id,
+          result: {
+            result: {
+              type: 'object',
+              value: simulateUnconfirmed
+                ? { found: false, names: [], files: [], dom_confirmed: false, upload_pending: false, upload_rejected: false }
+                : {
+                    found: true,
+                    names: ['Reda-Salem-Full-Stack-Engineer.pdf'],
+                    files: [{ name: 'Reda-Salem-Full-Stack-Engineer.pdf', size: pdfBytes }],
+                    dom_confirmed: true,
+                    confirmation_text: 'Reda-Salem-Full-Stack-Engineer.pdf attached',
+                    upload_pending: false,
+                    upload_rejected: false,
+                  },
+            },
+          },
+        });
+        return;
+      }
       if (req.method === 'DOM.setFileInputFiles') {
         if (req.params?.nodeId === 55) {
           sock.receive({ id: req.id, error: { code: -32000, message: 'Node is not a file input element' } });
@@ -1039,12 +1071,14 @@ test('12. cdp upload --trigger and button auto-fallback intercept Page.fileChoos
       WebSocketImpl: MockWebSocket,
       fetchImpl: () => {},
       httpRequestImpl: mockHttp,
+      sleepImpl: async () => {},
     };
 
     // 1. Explicit `--trigger` mode
     const triggerRes = await runCdpCli(wsDir, ['upload', '--trigger', '#upload-btn', pdfPath, '--json'], mockDeps);
     assert.equal(triggerRes.exitCode, 0, JSON.stringify(triggerRes.data));
     assert.equal(triggerRes.data.uploaded, true);
+    assert.equal(triggerRes.data.upload_state, 'upload_verified');
     assert.equal(triggerRes.data.method, 'file_chooser_interception');
     assert.equal(triggerRes.data.backend_node_id, 777);
     assert.deepEqual(setFilesParams, { backendNodeId: 777, files: [pdfPath] });
@@ -1056,9 +1090,17 @@ test('12. cdp upload --trigger and button auto-fallback intercept Page.fileChoos
     const autoRes = await runCdpCli(wsDir, ['upload', '#upload-btn', pdfPath, '--json'], mockDeps);
     assert.equal(autoRes.exitCode, 0, JSON.stringify(autoRes.data));
     assert.equal(autoRes.data.uploaded, true);
+    assert.equal(autoRes.data.upload_state, 'upload_verified');
     assert.equal(autoRes.data.method, 'file_chooser_interception');
     assert.deepEqual(setFilesParams, { backendNodeId: 777, files: [pdfPath] });
     assert.deepEqual(interceptStates, [true, false]);
+
+    // 3. Unconfirmed DOM after chooser upload MUST fail with upload_unconfirmed (never fake success!)
+    simulateUnconfirmed = true;
+    const unconfRes = await runCdpCli(wsDir, ['upload', '--trigger', '#upload-btn', pdfPath, '--timeout', '500', '--json'], mockDeps);
+    assert.equal(unconfRes.exitCode, 1);
+    assert.equal(unconfRes.data.uploaded, false);
+    assert.equal(unconfRes.data.upload_state, 'upload_unconfirmed');
   } finally {
     MockWebSocket.handler = null;
     fs.rmSync(wsDir, { recursive: true, force: true });
@@ -3021,4 +3063,859 @@ test('21. P0 Security Remediation Round 2 Red-Team Suite: SEC-P0-01..06, SEC-P0-
     MockWebSocket.handler = null;
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
+});
+
+test('22. Phase 2 CDP Target Management: --target/--target-id parity, session persistence, no silent tab switching/blank creation, reconnect & structured error codes', async () => {
+  const wsDir = makeTempDir('veycraft-cdp-target-p2-');
+  try {
+    // 1. Both --target and --target-id resolve to canonical targetId
+    const pShort = parseCdpArgs(['snapshot', '--target', 'TAB-A', '--json']);
+    const pLong = parseCdpArgs(['snapshot', '--target-id', 'TAB-A', '--json']);
+    const pEq = parseCdpArgs(['snapshot', '--target-id=TAB-A', '--json']);
+    assert.equal(pShort.targetId, 'TAB-A');
+    assert.equal(pLong.targetId, 'TAB-A');
+    assert.equal(pEq.targetId, 'TAB-A');
+    assert.ok(CDP_ERROR_CODES.includes('target_not_found'));
+    assert.ok(CDP_ERROR_CODES.includes('session_reconnect_failed'));
+    assert.ok(CDP_ERROR_CODES.includes('navigation_failed'));
+
+    let blankTabsCreated = 0;
+    let activeTabs = [
+      { id: 'TAB-OTHER', type: 'page', title: 'Other Tab', url: 'https://example.org/other', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-OTHER' },
+      { id: 'TAB-JOB', type: 'page', title: 'Target Job', url: 'https://boards.greenhouse.io/acme/jobs/42', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-JOB' },
+    ];
+    let connectedWsUrls = [];
+    let failFirstConnect = true;
+
+    class DropOnceMockWs extends MockWebSocket {
+      constructor(url) {
+        connectedWsUrls.push(url);
+        super(url);
+        if (failFirstConnect && url.includes('TAB-JOB')) {
+          failFirstConnect = false;
+          this.readyState = 3;
+          queueMicrotask(() => {
+            this._emit('error', { message: 'transient socket drop' });
+          });
+        }
+      }
+    }
+
+    const mockHttp = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') {
+        return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0.0.0', 'Protocol-Version': '1.3' }) };
+      }
+      if (endpointPath === '/json/list') {
+        return { status: 200, body: JSON.stringify(activeTabs) };
+      }
+      if (String(endpointPath).startsWith('/json/new')) {
+        blankTabsCreated++;
+        return { status: 200, body: JSON.stringify({ id: 'TAB-BLANK', type: 'page', url: 'about:blank', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-BLANK' }) };
+      }
+      throw new Error(`Unexpected path ${endpointPath}`);
+    };
+
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.enable') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Page.navigate') {
+        sock.receive({ id: req.id, result: { errorText: 'net::ERR_NAME_NOT_RESOLVED' } });
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        sock.receive({
+          id: req.id,
+          result: { result: { type: 'object', value: { ok: true, url: 'https://boards.greenhouse.io/acme/jobs/42', title: 'Target Job', fields: [], buttons: [] } } },
+        });
+      }
+    };
+
+    const deps = {
+      nodeVersion: '22.12.0',
+      WebSocketImpl: DropOnceMockWs,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttp,
+      sleepImpl: async () => {},
+    };
+
+    // 2. Missing explicit --target-id fails closed with target_not_found and NEVER switches tabs or opens a blank tab
+    const missingTarget = await runCdpCli(wsDir, ['snapshot', '--target-id', 'TAB-MISSING', '--json'], deps);
+    assert.equal(missingTarget.exitCode, 1);
+    assert.equal(missingTarget.data.error_code, 'target_not_found');
+    assert.equal(blankTabsCreated, 0);
+
+    // 3. Reconnects cleanly on transient WebSocket interruption and persists .veycraft-cdp-session.json
+    const snapTarget = await runCdpCli(wsDir, ['snapshot', '--target-id', 'TAB-JOB', '--json'], deps);
+    assert.equal(snapTarget.exitCode, 0, JSON.stringify(snapTarget.data));
+    assert.equal(snapTarget.data.target_id, 'TAB-JOB');
+    assert.equal(connectedWsUrls.filter(u => u.includes('TAB-JOB')).length, 2);
+    assert.equal(connectedWsUrls.some(u => u.includes('TAB-OTHER')), false);
+
+    const profileDir = resolveChromeProfileDir(wsDir);
+    const savedSess = readRecordedCdpSession(profileDir);
+    assert.equal(savedSess?.targetId, 'TAB-JOB');
+
+    // 4. Subsequent command omitting --target still reuses recorded targetId (does not jump to TAB-OTHER)
+    connectedWsUrls = [];
+    const nextSnap = await runCdpCli(wsDir, ['snapshot', '--json'], deps);
+    assert.equal(nextSnap.exitCode, 0);
+    assert.equal(nextSnap.data.target_id, 'TAB-JOB');
+    assert.equal(connectedWsUrls.every(u => u.includes('TAB-JOB')), true);
+
+    // 5. reconnectCdpTarget returns session_reconnect_failed when WebSocket keeps failing
+    class AlwaysFailWs extends MockWebSocket {
+      constructor(url) {
+        super(url);
+        this.readyState = 3;
+        queueMicrotask(() => {
+          this._emit('error', { message: 'connection reset' });
+        });
+      }
+    }
+    await assert.rejects(
+      () => reconnectCdpTarget({
+        root: wsDir,
+        port: 9222,
+        targetId: 'TAB-JOB',
+        maxRetries: 2,
+        retryDelayMs: 1,
+        WebSocketImpl: AlwaysFailWs,
+        httpRequestImpl: mockHttp,
+        sleepImpl: async () => {},
+      }),
+      (err) => classifyCdpError(err) === 'session_reconnect_failed',
+    );
+
+    // 6. Navigation failure maps to navigation_failed error_code
+    const navFail = await runCdpCli(wsDir, ['open', 'https://boards.greenhouse.io/acme/jobs/42', '--target-id', 'TAB-JOB', '--json'], {
+      ...deps,
+      lookupImpl: async () => [{ address: '104.16.0.1', family: 4 }],
+    });
+    assert.equal(navFail.exitCode, 1);
+    assert.equal(navFail.data.error_code, 'navigation_failed');
+
+    // 7. Persistent .veycraft-cdp-session.json strips query, fragment, path & credentials, sets 0600 mode, and fails closed on stale targets after restart
+    writeRecordedCdpSession(profileDir, {
+      targetId: 'TAB-PRE-RESTART',
+      port: 9222,
+      url: 'https://user:secretpass@boards.greenhouse.io/acme/jobs/42?token=tok123&utm_source=x#access_token=abc',
+    });
+    const rawSessText = fs.readFileSync(path.join(profileDir, '.veycraft-cdp-session.json'), 'utf8');
+    assert.equal(rawSessText.includes('token='), false, 'Session file must NEVER persist query parameters');
+    assert.equal(rawSessText.includes('access_token'), false, 'Session file must NEVER persist URL fragments or tokens');
+    assert.equal(rawSessText.includes('secretpass'), false, 'Session file must NEVER persist credentials');
+    assert.equal(rawSessText.includes('/acme/jobs'), false, 'Session file must store origin only, not full URL');
+    const parsedSessJson = JSON.parse(rawSessText);
+    assert.deepEqual(Object.keys(parsedSessJson).sort(), ['origin', 'port', 'targetId', 'updated_at']);
+    assert.equal(parsedSessJson.origin, 'https://boards.greenhouse.io');
+    assert.equal(parsedSessJson.url, undefined);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(profileDir, '.veycraft-cdp-session.json')).mode & 0o777, 0o600);
+    } else {
+      // On Windows NTFS, chmodSync() is a no-op for ACLs. The session file inherits the
+      // workspace/.chrome-profile directory ACL (all Authenticated Users have modify rights).
+      // Protection relies on the OS user-session boundary, not on file permissions.
+      // We assert the file exists and contains only the expected safe keys.
+      const sessKeys = Object.keys(JSON.parse(fs.readFileSync(path.join(profileDir, '.veycraft-cdp-session.json'), 'utf8'))).sort();
+      assert.deepEqual(sessKeys, ['origin', 'port', 'targetId', 'updated_at'], 'Windows: session file must contain only safe keys (no credentials or query params)');
+    }
+
+    // Simulated browser restart: /json/list has only a new tab TAB-RESTARTED-1
+    activeTabs = [
+      { id: 'TAB-RESTARTED-1', type: 'page', title: 'Restarted Tab', url: 'https://example.org/new', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-RESTARTED-1' },
+    ];
+    connectedWsUrls = [];
+    const staleSessSnap = await runCdpCli(wsDir, ['snapshot', '--json'], deps);
+    assert.equal(staleSessSnap.exitCode, 1);
+    assert.equal(staleSessSnap.data.error_code, 'target_not_found');
+    assert.equal(connectedWsUrls.length, 0, 'Stale recorded session target MUST NOT silently switch to TAB-RESTARTED-1');
+  } finally {
+    MockWebSocket.handler = null;
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('23. Phase 2 PDF Upload Verification: --require-pdf, --expected-sha256, accept filter, pending->verified polling, rejection & unconfirmed states', async () => {
+  const wsDir = makeTempDir('veycraft-cdp-upload-p2-');
+  try {
+    assert.deepEqual(UPLOAD_STATES, ['upload_pending', 'upload_verified', 'upload_failed', 'upload_rejected', 'upload_unconfirmed']);
+    assert.equal(isFileAcceptedByAcceptAttr('.pdf,application/pdf', 'cv.pdf'), true);
+    assert.equal(isFileAcceptedByAcceptAttr('.doc,.docx', 'cv.pdf'), false);
+    assert.equal(evaluateUploadVerificationState({ upload_pending: true }, { expectedName: 'cv.pdf', expectedSize: 10 }).upload_state, 'upload_pending');
+    assert.equal(evaluateUploadVerificationState({ upload_failed: true, failure_reason: 'Server 500' }, { expectedName: 'cv.pdf' }).upload_state, 'upload_failed');
+
+    const pdfPath = path.join(wsDir, 'logs', 'resumes', 'Validated-CV.pdf');
+    const txtPath = path.join(wsDir, 'logs', 'resumes', 'notes.txt');
+    const badPdfPath = path.join(wsDir, 'logs', 'resumes', 'truncated.pdf');
+    fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
+    fs.writeFileSync(pdfPath, '%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n', 'utf8');
+    fs.writeFileSync(txtPath, 'plain text', 'utf8');
+    fs.writeFileSync(badPdfPath, '%PDF-1.4\nno eof trailer', 'utf8');
+
+    const { sha256: goodSha, size: goodSize } = validateLocalUploadPath(pdfPath, { root: wsDir, requirePdf: true });
+    const mockHttp = async ({ endpointPath }) => {
+      if (endpointPath === '/json/version') {
+        return { status: 200, body: JSON.stringify({ Browser: 'Chrome/158.0.0.0', 'Protocol-Version': '1.3' }) };
+      }
+      if (endpointPath === '/json/list') {
+        return {
+          status: 200,
+          body: JSON.stringify([{
+            id: 'TAB-UP',
+            type: 'page',
+            title: 'ATS Form',
+            url: 'https://boards.greenhouse.io/acme/jobs/1',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-UP',
+          }]),
+        };
+      }
+      throw new Error(`Unexpected ${endpointPath}`);
+    };
+
+    let scenario = 'pending_then_verified';
+    let verifyPollCount = 0;
+    let setFilesCalled = 0;
+    MockWebSocket.handler = (sock, req) => {
+      if (req.method === 'DOM.enable' || req.method === 'Runtime.enable') {
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'DOM.getDocument') {
+        sock.receive({ id: req.id, result: { root: { nodeId: 1 } } });
+        return;
+      }
+      if (req.method === 'DOM.querySelector') {
+        sock.receive({ id: req.id, result: { nodeId: 88 } });
+        return;
+      }
+      if (req.method === 'DOM.setFileInputFiles') {
+        setFilesCalled++;
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Runtime.evaluate') {
+        const expr = String(req.params?.expression || '');
+        if (expr.includes('getAttribute(\'accept\')')) {
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: {
+                  found: true,
+                  tag: 'input',
+                  type: 'file',
+                  accept: scenario === 'wrong_accept' ? '.docx' : '.pdf',
+                },
+              },
+            },
+          });
+          return;
+        }
+        verifyPollCount++;
+        if (scenario === 'pending_then_verified') {
+          const done = verifyPollCount >= 2;
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: done
+                  ? { found: true, names: ['Validated-CV.pdf'], files: [{ name: 'Validated-CV.pdf', size: goodSize }], dom_confirmed: true, confirmation_text: 'Validated-CV.pdf uploaded', upload_pending: false, upload_rejected: false }
+                  : { found: true, names: ['Validated-CV.pdf'], files: [{ name: 'Validated-CV.pdf', size: goodSize }], dom_confirmed: false, upload_pending: true, pending_reason: 'Uploading...' },
+              },
+            },
+          });
+          return;
+        }
+        if (scenario === 'ats_rejected') {
+          sock.receive({
+            id: req.id,
+            result: {
+              result: {
+                type: 'object',
+                value: { found: true, names: [], files: [], dom_confirmed: false, upload_pending: false, upload_rejected: true, rejection_reason: 'File too large (max 2MB)' },
+              },
+            },
+          });
+        }
+      }
+    };
+
+    const deps = {
+      nodeVersion: '22.12.0',
+      cwd: wsDir,
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: () => {},
+      httpRequestImpl: mockHttp,
+      sleepImpl: async () => {},
+    };
+
+    // Reject non-PDF, truncated PDF, and SHA-256 mismatch locally before browser upload
+    const nonPdfRes = await runCdpCli(wsDir, ['upload', '#resume', txtPath, '--require-pdf', '--json'], deps);
+    assert.equal(nonPdfRes.exitCode, 1);
+    assert.equal(nonPdfRes.data.upload_state, 'upload_rejected');
+
+    const badTrailerRes = await runCdpCli(wsDir, ['upload', '#resume', badPdfPath, '--require-pdf', '--json'], deps);
+    assert.equal(badTrailerRes.exitCode, 1);
+    assert.equal(badTrailerRes.data.upload_state, 'upload_rejected');
+
+    const badShaRes = await runCdpCli(wsDir, ['upload', '#resume', pdfPath, '--require-pdf', '--expected-sha256', '0'.repeat(64), '--json'], deps);
+    assert.equal(badShaRes.exitCode, 1);
+    assert.equal(badShaRes.data.upload_state, 'upload_rejected');
+    assert.equal(setFilesCalled, 0);
+
+    // Reject before DOM.setFileInputFiles when input accept=".docx" excludes .pdf
+    scenario = 'wrong_accept';
+    const acceptRejectRes = await runCdpCli(wsDir, ['upload', '#resume', pdfPath, '--require-pdf', '--expected-sha256', goodSha, '--json'], deps);
+    assert.equal(acceptRejectRes.exitCode, 1);
+    assert.equal(acceptRejectRes.data.upload_state, 'upload_rejected');
+    assert.equal(setFilesCalled, 0);
+
+    // Poll upload_pending -> upload_verified cleanly
+    scenario = 'pending_then_verified';
+    verifyPollCount = 0;
+    const okRes = await runCdpCli(wsDir, ['upload', '#resume', pdfPath, '--require-pdf', '--expected-sha256', goodSha, '--target-id', 'TAB-UP', '--json'], deps);
+    assert.equal(okRes.exitCode, 0, JSON.stringify(okRes.data));
+    assert.equal(okRes.data.upload_state, 'upload_verified');
+    assert.equal(okRes.data.read_back_size, goodSize);
+    assert.equal(okRes.data.dom_confirmed, true);
+    assert.equal(verifyPollCount, 2);
+
+    // ATS error banner returns upload_rejected
+    scenario = 'ats_rejected';
+    const atsRejRes = await runCdpCli(wsDir, ['upload', '#resume', pdfPath, '--require-pdf', '--expected-sha256', goodSha, '--json'], deps);
+    assert.equal(atsRejRes.exitCode, 1);
+    assert.equal(atsRejRes.data.upload_state, 'upload_rejected');
+    assert.match(atsRejRes.data.error, /File too large/i);
+  } finally {
+    MockWebSocket.handler = null;
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('24. Phase 2 Real Headless Chrome CDP: redirect-safe targetId lock, dynamic upload & ATS verification, radio/combobox/select/dynamic read-back against 127.0.0.1', async (t) => {
+  const { detectHeadlessBrowser } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
+  const chromeBin = detectHeadlessBrowser();
+  if (!chromeBin) {
+    t.skip('No local Chrome/Chromium/Edge binary available on this machine.');
+    return;
+  }
+
+  const getFreePort = () => new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+  });
+
+  await withChromeTestLock('cdp-phase2-real-chrome', async () => {
+    const wsDir = makeTempDir('veycraft-cdp-phase2-live-');
+    let mockServer = null;
+    let headlessChrome = null;
+    let cdpPort = null;
+    let submitCount = 0;
+    let serverUploadCount = 0;
+    let serverUploadedBytes = 0;
+    try {
+      const pdfPath = path.join(wsDir, 'logs', 'resumes', 'Reda-Salem-Phase2-CV.pdf');
+      fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
+      fs.writeFileSync(pdfPath, '%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n', 'utf8');
+      const { sha256: pdfSha, size: pdfSize } = validateLocalUploadPath(pdfPath, { root: wsDir, requirePdf: true });
+
+      const atsHtml = `<!doctype html>
+<html>
+<head><title>Acme Phase 2 ATS</title></head>
+<body>
+  <form id="ats-form" action="/submitted" method="POST">
+    <label for="full_name">Full Name</label>
+    <input id="full_name" name="full_name" type="text" required />
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required />
+    <label for="phone">Phone</label>
+    <input id="phone" name="phone" type="tel" />
+    <label for="summary">Summary</label>
+    <textarea id="summary" name="summary"></textarea>
+    <label for="country">Country</label>
+    <select id="country" name="country">
+      <option value="">Select</option>
+      <option value="EG">Egypt</option>
+      <option value="DE">Germany</option>
+    </select>
+    <fieldset>
+      <legend>Work Authorization</legend>
+      <label><input type="radio" id="auth_yes" name="work_auth" value="yes" /> Yes</label>
+      <label><input type="radio" id="auth_no" name="work_auth" value="no" /> No</label>
+    </fieldset>
+    <label for="location_combo">City</label>
+    <input id="location_combo" name="location_combo" role="combobox" type="text" aria-controls="city_list" />
+    <ul id="city_list" role="listbox" hidden>
+      <li role="option" data-val="Cairo, Egypt">Cairo, Egypt</li>
+      <li role="option" data-val="Alexandria, Egypt">Alexandria, Egypt</li>
+    </ul>
+    <label><input id="agree_terms" type="checkbox" name="agree_terms" /> I confirm accuracy</label>
+    <div id="dynamic-mount"></div>
+    <div id="upload-wrap">
+      <div id="resume-status" role="status"></div>
+    </div>
+    <div id="chooser-wrap" data-upload="1">
+      <input id="chooser_file" type="file" accept=".pdf,application/pdf" style="display:none" />
+      <button id="chooser_btn" type="button" onclick="document.getElementById('chooser_file').click()">Upload CV</button>
+      <div id="chooser-status" role="status"></div>
+    </div>
+    <div id="reject-wrap" data-upload="1">
+      <input id="reject_file" type="file" accept=".pdf" />
+      <div id="reject-alert" role="alert" style="display:none"></div>
+    </div>
+    <div id="fail-wrap" data-upload="1">
+      <input id="fail_file" type="file" accept=".pdf" />
+      <div id="fail-alert" role="alert" style="display:none"></div>
+    </div>
+    <div id="docx-only-wrap">
+      <input id="docx_only_file" type="file" accept=".docx" />
+    </div>
+    <div id="client-only-wrap" data-upload="1">
+      <input id="client_only_file" type="file" accept=".pdf" />
+    </div>
+    <button id="submit_app" type="submit">Submit Application</button>
+  </form>
+  <script>
+    const combo = document.getElementById('location_combo');
+    const list = document.getElementById('city_list');
+    combo.addEventListener('input', () => { list.hidden = false; });
+    list.addEventListener('click', (e) => {
+      const opt = e.target.closest('[role="option"]');
+      if (opt) { combo.value = opt.textContent.trim(); list.hidden = true; }
+    });
+    const chooserFile = document.getElementById('chooser_file');
+    chooserFile.addEventListener('change', async () => {
+      const f = chooserFile.files && chooserFile.files[0];
+      if (!f) return;
+      const st = document.getElementById('chooser-status');
+      st.setAttribute('aria-busy', 'true');
+      st.textContent = 'Uploading ' + f.name;
+      const body = await f.arrayBuffer();
+      const resp = await fetch('/upload', { method: 'POST', body });
+      st.removeAttribute('aria-busy');
+      if (resp.ok) {
+        st.textContent = f.name + ' uploaded to server';
+      }
+    });
+    document.getElementById('reject_file').addEventListener('change', () => {
+      const el = document.getElementById('reject-alert');
+      el.style.display = 'block';
+      el.textContent = 'Unsupported format or file rejected by policy';
+    });
+    document.getElementById('fail_file').addEventListener('change', () => {
+      const el = document.getElementById('fail-alert');
+      el.style.display = 'block';
+      el.textContent = 'Upload failed: server error 500';
+    });
+    // Delayed dynamic field & delayed dynamic file input (mounts after 220ms)
+    setTimeout(() => {
+      const inp = document.createElement('input');
+      inp.id = 'dynamic_portfolio';
+      inp.name = 'dynamic_portfolio';
+      inp.type = 'url';
+      document.getElementById('dynamic-mount').appendChild(inp);
+
+      const fileInp = document.createElement('input');
+      fileInp.id = 'resume_file';
+      fileInp.name = 'resume_file';
+      fileInp.type = 'file';
+      fileInp.accept = '.pdf,application/pdf';
+      fileInp.addEventListener('change', () => {
+        const st = document.getElementById('resume-status');
+        if (fileInp.files && fileInp.files[0]) {
+          st.textContent = 'Processing ' + fileInp.files[0].name;
+          st.setAttribute('aria-busy', 'true');
+          setTimeout(() => {
+            st.removeAttribute('aria-busy');
+            st.textContent = fileInp.files[0].name + ' (' + fileInp.files[0].size + ' bytes) attached';
+          }, 180);
+        }
+      });
+      document.getElementById('upload-wrap').insertBefore(fileInp, document.getElementById('resume-status'));
+    }, 220);
+  </script>
+</body>
+</html>`;
+
+      mockServer = http.createServer((req, res) => {
+        const urlPath = (req.url || '/').split('?')[0];
+        if (urlPath === '/apply-start') {
+          res.writeHead(302, { Location: '/apply/form' });
+          res.end();
+          return;
+        }
+        if (urlPath === '/upload' && req.method === 'POST') {
+          const chunks = [];
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', () => {
+            serverUploadCount++;
+            serverUploadedBytes = Buffer.concat(chunks).length;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, bytes: serverUploadedBytes }));
+          });
+          return;
+        }
+        if (urlPath === '/submitted') {
+          submitCount++;
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>Submitted</h1>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(urlPath === '/other' ? '<html><head><title>Other</title></head><body><h1>Other Tab</h1></body></html>' : atsHtml);
+      });
+      await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+      const appPort = mockServer.address().port;
+      const startUrl = `http://127.0.0.1:${appPort}/apply-start`;
+      const otherUrl = `http://127.0.0.1:${appPort}/other`;
+
+      cdpPort = await getFreePort();
+      const profileDir = path.join(wsDir, 'workspace', '.chrome-profile');
+      headlessChrome = await launchIsolatedHeadlessChrome({
+        browserBin: chromeBin,
+        profileDir,
+        port: cdpPort,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: wsDir,
+      });
+
+      const liveOpts = {
+        source: REPO_ROOT,
+        cwd: wsDir,
+        allowLoopbackNav: true,
+        sleepImpl: (ms) => new Promise(r => setTimeout(r, Math.min(ms, 250))),
+      };
+
+      // Open unrelated second tab + primary ATS tab (which redirects /apply-start -> /apply/form)
+      const otherOpen = await runCdpCli(wsDir, ['open', otherUrl, '--port', String(cdpPort), '--no-launch', '--json'], liveOpts);
+      assert.equal(otherOpen.exitCode, 0, JSON.stringify(otherOpen.data));
+      const formOpen = await runCdpCli(wsDir, ['open', startUrl, '--new-tab', '--port', String(cdpPort), '--no-launch', '--json'], liveOpts);
+      assert.equal(formOpen.exitCode, 0, JSON.stringify(formOpen.data));
+      const formTargetId = formOpen.data.target_id;
+      assert.ok(formTargetId);
+      assert.notEqual(formTargetId, otherOpen.data.target_id);
+      assert.match(formOpen.data.url, /\/apply\/form$/);
+
+      // Missing targetId must return target_not_found without switching to other tab
+      const badTarget = await runCdpCli(wsDir, ['snapshot', '--target-id', 'NO-SUCH-TARGET', '--port', String(cdpPort), '--json'], liveOpts);
+      assert.equal(badTarget.exitCode, 1);
+      assert.equal(badTarget.data.error_code, 'target_not_found');
+
+      // Upload delayed dynamic #resume_file with --require-pdf & --expected-sha256, verify async pending -> upload_verified + DOM badge
+      const upRes = await runCdpCli(
+        wsDir,
+        ['upload', '#resume_file', pdfPath, '--require-pdf', '--expected-sha256', pdfSha, '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(upRes.exitCode, 0, JSON.stringify(upRes.data));
+      assert.equal(upRes.data.target_id, formTargetId);
+      assert.equal(upRes.data.upload_state, 'upload_verified');
+      assert.equal(upRes.data.verification_scope, 'visible_attachment_confirmed');
+      assert.equal(upRes.data.input_file_selected, true);
+      assert.equal(upRes.data.visible_attachment_confirmed, true);
+      assert.equal(upRes.data.server_receipt_verified, false);
+      assert.equal(upRes.data.read_back_size, pdfSize);
+      assert.equal(upRes.data.dom_confirmed, true);
+      assert.match(upRes.data.confirmation_text || '', /Reda-Salem-Phase2-CV\.pdf/);
+
+      // Plain <input type="file"> with no JS badge/handler verifies browser_input_selected_pending_submit without claiming visible DOM or server receipt
+      const clientOnlyPdfPath = path.join(wsDir, 'logs', 'resumes', 'Client-Only-Pending-Submit.pdf');
+      fs.writeFileSync(clientOnlyPdfPath, '%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n', 'utf8');
+      const { sha256: coSha, size: coSize } = validateLocalUploadPath(clientOnlyPdfPath, { root: wsDir, requirePdf: true });
+      const clientOnlyUp = await runCdpCli(
+        wsDir,
+        ['upload', '#client_only_file', clientOnlyPdfPath, '--require-pdf', '--expected-sha256', coSha, '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(clientOnlyUp.exitCode, 0, JSON.stringify(clientOnlyUp.data));
+      assert.equal(clientOnlyUp.data.upload_state, 'upload_verified');
+      assert.equal(clientOnlyUp.data.verification_scope, 'browser_input_selected_pending_submit');
+      assert.equal(clientOnlyUp.data.input_file_selected, true);
+      assert.equal(clientOnlyUp.data.visible_attachment_confirmed, false);
+      assert.equal(clientOnlyUp.data.dom_confirmed, false);
+      assert.equal(clientOnlyUp.data.server_receipt_verified, false);
+      assert.equal(clientOnlyUp.data.read_back_size, coSize);
+
+      // Fill standard fields, select, radio group (by label), combobox, checkbox, and delayed dynamic URL input
+      const fillManyRes = await runCdpCli(wsDir, ['fill-many', '--stdin', '--target-id', formTargetId, '--port', String(cdpPort), '--json'], {
+        ...liveOpts,
+        stdinText: JSON.stringify({
+          '#full_name': 'Alex Morgan',
+          '#email': 'alex@example.test',
+          '#phone': '+201000000000',
+          '#summary': 'Senior TypeScript and Node.js engineer.',
+          '#country': 'Egypt',
+          'input[name="work_auth"]': 'Yes',
+          '#agree_terms': 'true',
+          '#dynamic_portfolio': 'https://example.test/portfolio',
+        }),
+      });
+      assert.equal(fillManyRes.exitCode, 0, JSON.stringify(fillManyRes.data));
+      assert.equal(fillManyRes.data.target_id, formTargetId);
+      assert.equal(fillManyRes.data.filled_count, 8);
+      assert.equal(fillManyRes.data.never_submitted, true);
+
+      const comboRes = await runCdpCli(wsDir, ['fill', '#location_combo', 'Cairo, Egypt', '--combobox', '--target-id', formTargetId, '--port', String(cdpPort), '--json'], liveOpts);
+      assert.equal(comboRes.exitCode, 0, JSON.stringify(comboRes.data));
+      assert.equal(comboRes.data.read_back_value, 'Cairo, Egypt');
+
+      // Snapshot read-back on locked targetId verifies all fields AND attached PDF size/name, with 0 submits
+      const finalSnap = await runCdpCli(wsDir, ['snapshot', '--fields-only', '--target-id', formTargetId, '--port', String(cdpPort), '--json'], liveOpts);
+      assert.equal(finalSnap.exitCode, 0, JSON.stringify(finalSnap.data));
+      assert.equal(finalSnap.data.target_id, formTargetId);
+      assert.match(finalSnap.data.url, /\/apply\/form$/);
+      const bySel = new Map((finalSnap.data.fields || []).map(f => [f.selector, f]));
+      assert.equal(bySel.get('#full_name')?.value, 'Alex Morgan');
+      assert.equal(bySel.get('#country')?.value, 'EG');
+      assert.equal(bySel.get('#auth_yes')?.checked, true);
+      assert.equal(bySel.get('#agree_terms')?.checked, true);
+      assert.equal(bySel.get('#location_combo')?.value, 'Cairo, Egypt');
+      assert.equal(bySel.get('#dynamic_portfolio')?.value, 'https://example.test/portfolio');
+      assert.match(bySel.get('#resume_file')?.value || '', /Reda-Salem-Phase2-CV\.pdf$/);
+      assert.equal(bySel.get('#resume_file')?.file_sizes?.[0], pdfSize);
+      // Direct <input> DOM attachment updates browser input & visible ATS DOM badge without yet POSTing to /upload
+      assert.equal(serverUploadCount, 0);
+
+      // Real Chrome Page.fileChooserOpened upload -> triggers client JS fetch('/upload') POST proving server receipt too
+      const chooserUp = await runCdpCli(
+        wsDir,
+        ['upload', '--trigger', '#chooser_btn', pdfPath, '--require-pdf', '--expected-sha256', pdfSha, '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(chooserUp.exitCode, 0, JSON.stringify(chooserUp.data));
+      assert.equal(chooserUp.data.method, 'file_chooser_interception');
+      assert.equal(chooserUp.data.upload_state, 'upload_verified');
+      assert.equal(chooserUp.data.read_back_size, pdfSize);
+      assert.equal(serverUploadCount, 1, 'Real Chrome chooser upload must deliver exact file bytes to server /upload');
+      assert.equal(serverUploadedBytes, pdfSize);
+
+      // Real Chrome rejection & failure detection
+      const docxAcceptRej = await runCdpCli(
+        wsDir,
+        ['upload', '#docx_only_file', pdfPath, '--require-pdf', '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(docxAcceptRej.exitCode, 1);
+      assert.equal(docxAcceptRej.data.upload_state, 'upload_rejected');
+
+      const atsPolicyRej = await runCdpCli(
+        wsDir,
+        ['upload', '#reject_file', pdfPath, '--require-pdf', '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(atsPolicyRej.exitCode, 1);
+      assert.equal(atsPolicyRej.data.upload_state, 'upload_rejected');
+      assert.match(atsPolicyRej.data.error, /rejected by policy/i);
+
+      const atsServerFail = await runCdpCli(
+        wsDir,
+        ['upload', '#fail_file', pdfPath, '--require-pdf', '--target-id', formTargetId, '--port', String(cdpPort), '--json'],
+        liveOpts,
+      );
+      assert.equal(atsServerFail.exitCode, 1);
+      assert.equal(atsServerFail.data.upload_state, 'upload_failed');
+      assert.match(atsServerFail.data.error, /Upload failed/i);
+
+      assert.equal(submitCount, 0);
+
+      // Restart real Chrome on the same profile & new port -> stale targetId must fail closed (target_not_found), never switch tabs
+      await headlessChrome.close();
+      headlessChrome = null;
+      const cdpPort2 = await getFreePort();
+      headlessChrome = await launchIsolatedHeadlessChrome({
+        browserBin: chromeBin,
+        profileDir,
+        port: cdpPort2,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: wsDir,
+      });
+      cdpPort = cdpPort2;
+      const afterRestartStale = await runCdpCli(
+        wsDir,
+        ['snapshot', '--target-id', formTargetId, '--port', String(cdpPort2), '--json'],
+        liveOpts,
+      );
+      assert.equal(afterRestartStale.exitCode, 1);
+      assert.equal(afterRestartStale.data.error_code, 'target_not_found');
+    } finally {
+      if (headlessChrome && typeof headlessChrome.close === 'function') {
+        await headlessChrome.close().catch(() => {});
+      } else if (cdpPort) {
+        await closeCdpBrowser({ root: wsDir, port: cdpPort, portExplicit: true }).catch(() => {});
+      }
+      if (mockServer) {
+        await new Promise((resolve) => mockServer.close(resolve));
+      }
+      try { fs.rmSync(wsDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
+  });
+});
+
+// ─── Test 25: Real Chrome WebSocket Reconnection ─────────────────────────────
+test('25. Phase 2 Real Chrome WebSocket Reconnection: mid-session interrupt, bounded retry, same targetId', async (t) => {
+  const { detectHeadlessBrowser } = await import(pathToFileURL(path.join(BIN_DIR, 'core-ops.mjs')).href);
+  const browserBin = detectHeadlessBrowser();
+  if (!browserBin) {
+    t.skip('No local Chrome/Chromium/Edge executable found on PATH.');
+    return;
+  }
+
+  await withChromeTestLock('cdp-phase2-ws-reconnect', async () => {
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-p2-wsrecon-'));
+    let mockServer = null;
+    let browserHandle = null;
+    let cdpPort = null;
+
+    try {
+      // Minimal mock ATS page – just needs to be a stable local page
+      mockServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>WS Reconnect Test</title></head><body><form id="f"><input id="email" type="email" required /><button type="submit">Apply</button></form></body></html>');
+      });
+      await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+      const mockPort = mockServer.address().port;
+      const pageUrl = `http://127.0.0.1:${mockPort}/apply`;
+
+      // Resolve getFreePort inline (same pattern as other tests)
+      cdpPort = await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.listen(0, '127.0.0.1', () => {
+          const p = srv.address().port;
+          srv.close((err) => { if (err) reject(err); else resolve(p); });
+        });
+      });
+
+      const profileDir = path.join(wsDir, 'workspace', '.chrome-profile');
+      browserHandle = await launchIsolatedHeadlessChrome({
+        browserBin,
+        profileDir,
+        port: cdpPort,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: wsDir,
+      });
+
+      // ── Step 1: Open mock page and capture targetId ──
+      const openRes = await runCdpCli(wsDir, [
+        'open', pageUrl, '--port', String(cdpPort), '--no-launch', '--json',
+      ], { allowLoopbackNav: true });
+      assert.equal(openRes.exitCode, 0, `open failed: ${JSON.stringify(openRes.data)}`);
+      const formTargetId = openRes.data.target_id;
+      assert.ok(formTargetId && typeof formTargetId === 'string', 'Must have a real targetId');
+
+      // ── Step 2: Confirm initial snapshot works on that targetId ──
+      const snap1 = await runCdpCli(wsDir, [
+        'snapshot', '--target-id', formTargetId, '--port', String(cdpPort), '--json',
+      ], { allowLoopbackNav: true });
+      assert.equal(snap1.exitCode, 0, `Initial snapshot failed: ${JSON.stringify(snap1.data)}`);
+      assert.equal(snap1.data.target_id, formTargetId, 'Initial snapshot must return same targetId');
+
+      // ── Step 3: Force-close the WebSocket by directly using CdpClient ──
+      // Connect a raw CdpClient, then call .close() mid-session to simulate WS drop
+      const targetsRaw = await (async () => {
+        const { default: http2 } = await import('node:http');
+        return new Promise((resolve, reject) => {
+          const req = http2.get(`http://127.0.0.1:${cdpPort}/json/list`, (res) => {
+            let body = '';
+            res.on('data', (c) => { body += c; });
+            res.on('end', () => { try { resolve(JSON.parse(body)); } catch (e) { reject(e); } });
+          });
+          req.on('error', reject);
+        });
+      })();
+      const liveTarget = targetsRaw.find((t2) => t2.id === formTargetId);
+      assert.ok(liveTarget, `Target ${formTargetId} must still be alive before WS interrupt`);
+
+      const rawClient = new CdpClient(liveTarget.webSocketDebuggerUrl, {
+        port: cdpPort,
+        WebSocketImpl: globalThis.WebSocket,
+        defaultTimeoutMs: 8000,
+      });
+      await rawClient.connect();
+
+      // Verify raw client can send a command
+      const titleResult = await rawClient.send('Runtime.evaluate', { expression: 'document.title' });
+      assert.ok(titleResult?.result?.value !== undefined, 'Raw CDP command must succeed before WS drop');
+
+      // Now force-close the WS from outside (simulate network interruption)
+      rawClient.ws?.close();
+      // Give the close event time to propagate
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(rawClient.closed, 'CdpClient.closed must be true after WS.close()');
+
+      // ── Step 4: reconnectCdpTarget must reconnect to the SAME targetId ──
+      const reconnected = await reconnectCdpTarget({
+        root: wsDir,
+        port: cdpPort,
+        targetId: formTargetId,
+        maxRetries: 3,
+        retryDelayMs: 100,
+        reconnecting: true,
+      });
+      assert.ok(reconnected.reconnected === true, 'reconnected flag must be true');
+      assert.equal(reconnected.target.id, formTargetId, 'Must reconnect to same targetId, not any other tab');
+      assert.ok(reconnected.client, 'Must return a live CdpClient');
+
+      // Verify the reconnected client can still execute commands on the right page
+      const titleAfter = await reconnected.client.send('Runtime.evaluate', { expression: 'document.title' });
+      assert.ok(
+        typeof titleAfter?.result?.value === 'string',
+        `Reconnected CDP command must succeed; got: ${JSON.stringify(titleAfter)}`,
+      );
+      await reconnected.client.close().catch(() => {});
+
+      // ── Step 5: snapshot via CLI on same targetId must still work ──
+      const snap2 = await runCdpCli(wsDir, [
+        'snapshot', '--target-id', formTargetId, '--port', String(cdpPort), '--json',
+      ], { allowLoopbackNav: true });
+      assert.equal(snap2.exitCode, 0, `Post-reconnect snapshot failed: ${JSON.stringify(snap2.data)}`);
+      assert.equal(snap2.data.target_id, formTargetId, 'Post-reconnect snapshot must return same targetId');
+
+      // ── Step 6: Bounded failure — after Chrome closes, reconnect exhausts retries ──
+      // Close browser entirely; then reconnect with maxRetries:1 must fail structurally
+      await browserHandle.close().catch(() => {});
+      browserHandle = null;
+
+      // Wait for port to close
+      await new Promise((r) => setTimeout(r, 400));
+
+      let reconnectErr = null;
+      try {
+        await reconnectCdpTarget({
+          root: wsDir,
+          port: cdpPort,
+          targetId: formTargetId,
+          maxRetries: 1,
+          retryDelayMs: 50,
+          reconnecting: true,
+        });
+      } catch (e) {
+        reconnectErr = e;
+      }
+      assert.ok(reconnectErr !== null, 'Must throw when Chrome is gone');
+      const errCode = classifyCdpError(reconnectErr);
+      const acceptableCodes = ['session_reconnect_failed', 'target_not_found', 'target_closed', 'cdp_connection_failed'];
+      assert.ok(
+        acceptableCodes.includes(errCode),
+        `Error code must be one of ${acceptableCodes.join('|')}; got ${errCode}: ${reconnectErr.message}`,
+      );
+    } finally {
+      if (browserHandle && typeof browserHandle.close === 'function') {
+        await browserHandle.close().catch(() => {});
+      }
+      if (mockServer) {
+        await new Promise((resolve) => mockServer.close(resolve)).catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      try { fs.rmSync(wsDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
+  });
 });

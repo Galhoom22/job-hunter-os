@@ -36,6 +36,11 @@ import {
   normalizeCanonicalPostingUrl,
   upsertDiscoveredJobs,
 } from './job-triage.mjs';
+import {
+  findLocalPdfBrowser as findEnginePdfBrowser,
+  generateAndValidateResumePdfSync,
+  markdownToBaselineDraft,
+} from './pdf-engine.mjs';
 
 const TEMPLATE_PLACEHOLDER_RE = /\{\{[^{}\r\n]+\}\}|\[\s*(?:YOUR|INSERT|REPLACE|TODO)[^\]\r\n]*\]/i;
 const STARTER_SCAFFOLD_RE = /\b(?:Jane Doe|John Doe|YOUR_NAME|YOUR_EMAIL|your-handle|your-site|replace-with-database-id|Acme Fintech|Nile Commerce)\b|(?:reda@example\.com|spam-recruiting\.example|current-employer\.example)/i;
@@ -758,7 +763,8 @@ export function ensureBaselineCvPdf(root, {
   platform = process.platform,
   env = process.env,
   force = false,
-  detectBrowserImpl = findLocalPdfBrowser,
+  preferEngine = 'auto',
+  detectBrowserImpl = findEnginePdfBrowser,
   renderPdfImpl = null,
 } = {}) {
   const resolvedRoot = path.resolve(root);
@@ -775,16 +781,32 @@ export function ensureBaselineCvPdf(root, {
   }
 
   const baselineDir = path.join(resolvedRoot, 'logs', 'resumes', '_baseline');
-  const htmlPath = path.join(baselineDir, 'baseline-cv.html');
+  const legacyHtmlPath = path.join(baselineDir, 'baseline-cv.html');
   const pdfPath = path.join(baselineDir, 'baseline-cv.pdf');
   const metaPath = path.join(baselineDir, '.baseline-meta.json');
   refuseSymlink(baselineDir, resolvedRoot, home);
 
-  const isValidPdf = (filePath) => {
+  let prevMeta = null;
+  if (fs.existsSync(metaPath)) {
+    try {
+      refuseSymlink(metaPath, resolvedRoot, home);
+      const parsedMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (isObj(parsedMeta)) prevMeta = parsedMeta;
+    } catch { /* ignore corrupt meta */ }
+  }
+
+  // Only remove legacy baseline-cv.html if prior Veycraft metadata explicitly recorded ownership;
+  // preserve any manually created user file and exclude it from baseline selection.
+  if (fs.existsSync(legacyHtmlPath) && prevMeta?.html_generated_by_veycraft === true) {
+    refuseSymlink(legacyHtmlPath, resolvedRoot, home);
+    try { fs.unlinkSync(legacyHtmlPath); } catch { /* ignore */ }
+  }
+
+  const isValidCachedPdf = (filePath) => {
     try {
       if (!fs.existsSync(filePath)) return false;
       const st = fs.lstatSync(filePath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size < 100) return false;
+      if (st.isSymbolicLink() || !st.isFile() || st.size < 250) return false;
       const fd = fs.openSync(filePath, 'r');
       const buf = Buffer.alloc(5);
       fs.readSync(fd, buf, 0, 5, 0);
@@ -795,86 +817,72 @@ export function ensureBaselineCvPdf(root, {
     }
   };
 
-  if (!force && isValidPdf(pdfPath) && fs.existsSync(metaPath)) {
-    try {
-      refuseSymlink(metaPath, resolvedRoot, home);
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-      if (isObj(meta) && meta.sha === cvData.sha) {
-        const size = fs.lstatSync(pdfPath).size;
-        return {
-          ok: true,
-          cached: true,
-          sha: cvData.sha,
-          pdf_path: pdfPath,
-          html_path: htmlPath,
-          bytes: size,
-        };
-      }
-    } catch { /* regenerate below */ }
-  }
-
-  const html = renderBaselineCvHtml(cvData.content);
-  writeAtomic(htmlPath, html, { boundary: resolvedRoot, home });
-
-  if (typeof renderPdfImpl === 'function') {
-    renderPdfImpl({ htmlPath, pdfPath, root: resolvedRoot });
-  } else {
-    const browser = detectBrowserImpl({ platform, env, home });
-    if (!browser) {
-      return {
-        ok: false,
-        cached: false,
-        sha: cvData.sha,
-        pdf_path: null,
-        html_path: htmlPath,
-        reason: 'Local Chrome/Chromium/Edge not found for headless PDF generation; HTML baseline saved.',
-      };
-    }
-    const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-baseline-pdf-'));
-    try {
-      const fileUrl = pathToFileURL(htmlPath).href;
-      spawnSync(
-        browser,
-        [
-          '--headless=new',
-          '--disable-gpu',
-          '--no-pdf-header-footer',
-          `--user-data-dir=${tmpProfile}`,
-          `--print-to-pdf=${pdfPath}`,
-          fileUrl,
-        ],
-        { stdio: 'pipe', timeout: 30000, windowsHide: true },
-      );
-    } finally {
-      try { fs.rmSync(tmpProfile, { recursive: true, force: true }); } catch { /* ignore */ }
-    }
-  }
-
-  if (!isValidPdf(pdfPath)) {
+  if (!force && isValidCachedPdf(pdfPath) && prevMeta && prevMeta.sha === cvData.sha) {
+    const size = fs.lstatSync(pdfPath).size;
     return {
-      ok: false,
-      cached: false,
+      ok: true,
+      cached: true,
       sha: cvData.sha,
-      pdf_path: null,
-      html_path: htmlPath,
-      reason: `Baseline PDF generation did not produce a valid PDF at ${pdfPath}.`,
+      pdf_path: pdfPath,
+      html_path: null,
+      bytes: size,
+      sha256: prevMeta.pdf_sha256 || null,
     };
   }
 
-  const size = fs.lstatSync(pdfPath).size;
+  const draft = markdownToBaselineDraft(cvData.content);
+  const pdfRes = generateAndValidateResumePdfSync({
+    draft,
+    pdfPath,
+    boundary: resolvedRoot,
+    home,
+    expected: {
+      email: draft.contact?.email || null,
+      experience: draft.experience || [],
+      links: draft.verified_links || [],
+    },
+    preferEngine,
+    platform,
+    env,
+    detectBrowserImpl,
+    renderPdfImpl,
+  });
+
+  if (!pdfRes.ok) {
+    return {
+      ok: false,
+      cached: false,
+      state: pdfRes.state,
+      sha: cvData.sha,
+      pdf_path: null,
+      html_path: null,
+      reason: pdfRes.error || `Baseline PDF generation did not produce a valid PDF at ${pdfPath}.`,
+    };
+  }
+
   writeAtomic(
     metaPath,
-    JSON.stringify({ sha: cvData.sha, generated_at: new Date().toISOString(), bytes: size }, null, 2) + '\n',
+    JSON.stringify({
+      sha: cvData.sha,
+      pdf_sha256: pdfRes.sha256,
+      engine: pdfRes.engine,
+      generated_at: new Date().toISOString(),
+      bytes: pdfRes.bytes,
+    }, null, 2) + '\n',
     { boundary: resolvedRoot, home },
   );
 
   return {
     ok: true,
     cached: false,
+    state: pdfRes.state,
+    engine: pdfRes.engine,
     sha: cvData.sha,
     pdf_path: pdfPath,
-    html_path: htmlPath,
-    bytes: size,
+    html_path: null,
+    bytes: pdfRes.bytes,
+    sha256: pdfRes.sha256,
+    page_count: pdfRes.page_count,
   };
 }
 

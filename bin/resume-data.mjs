@@ -609,7 +609,7 @@ export function extractPdfText(rawBuf, limits = {}) {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  const meaningfulChars = (text.match(/[A-Za-z0-9\u0600-\u06FF\u00C0-\u024F]/g) || []).length;
+  const meaningfulChars = (text.match(/[A-Za-z0-9\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF\u00C0-\u024F]/g) || []).length;
   const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
 
   // If zero readable text AND streams failed decompression (corrupt file, not a valid scanned image PDF)
@@ -688,7 +688,7 @@ export function extractCvDocument(filePath, {
   if (ext === '.docx') {
     const rawBuf = readFileBoundedSync(resolved, limits.maxDocxBytes || DOCX_LIMITS.MAX_INPUT_BYTES, '.docx file');
     const text = extractDocxText(rawBuf, limits.docxLimits || {});
-    const meaningfulChars = (text.match(/[A-Za-z0-9\u0600-\u06FF\u00C0-\u024F]/g) || []).length;
+    const meaningfulChars = (text.match(/[A-Za-z0-9\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF\u00C0-\u024F]/g) || []).length;
     if (meaningfulChars === 0) {
       throw new Error(`DOCX file contains no readable text: ${resolved}`);
     }

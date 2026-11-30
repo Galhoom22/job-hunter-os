@@ -34,6 +34,21 @@ const {
 } = await import(pathToFileURL(path.join(BIN_DIR, 'fs-safety.mjs')).href);
 
 const {
+  renderNativeAsciiPdfBuffer,
+} = await import(pathToFileURL(path.join(BIN_DIR, 'pdf-engine.mjs')).href);
+
+function writeSyntheticPdf(destAbs, summaryText = 'Built Node.js and TypeScript distributed systems.') {
+  fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+  const buf = renderNativeAsciiPdfBuffer({
+    headline: 'Synthetic Candidate',
+    summary: summaryText,
+    skills: ['Node.js', 'TypeScript', 'PostgreSQL'],
+    experience: [{ title: 'Backend Engineer', company: 'SynthCorp', date_range: '2021-01 - Present', bullets: [summaryText] }],
+  });
+  fs.writeFileSync(destAbs, buf);
+}
+
+const {
   MIN_SAMPLE_SIZE,
   computeApplicationId,
   computeCanonicalFingerprint,
@@ -2330,19 +2345,18 @@ test('15. Stage 6 (T12.3): Context-aware owner CV selection, cv-* folder collisi
     assert.equal( safeRel.startsWith('logs/resumes/cv-'), false );
 
     // 15b. Register owner CVs + seed a third-party entry in cv-versions.json to verify strict exclusion
-    const genericHtml = path.join(work, 'logs', 'resumes', 'base-generic', 'resume.html');
-    const aiHtml = path.join(work, 'logs', 'resumes', 'base-ai', 'resume.html');
-    const jobTailoredHtml = path.join(work, 'logs', 'resumes', 'novapay-senior-ai-engineer-gh-201', 'resume.html');
-    for (const f of [genericHtml, aiHtml, jobTailoredHtml]) {
-      fs.mkdirSync(path.dirname(f), { recursive: true });
-      fs.writeFileSync(f, '<!doctype html><html><head><title>Synthetic Candidate</title></head><body><h1>Synthetic Candidate</h1><p>Built Node.js and TypeScript distributed systems.</p><ul><li>Shipped API gateway handling 1200 requests per second.</li></ul></body></html>');
+    const genericPdf = path.join(work, 'logs', 'resumes', 'base-generic', 'resume.pdf');
+    const aiPdf = path.join(work, 'logs', 'resumes', 'base-ai', 'resume.pdf');
+    const jobTailoredPdf = path.join(work, 'logs', 'resumes', 'novapay-senior-ai-engineer-gh-201', 'resume.pdf');
+    for (const f of [genericPdf, aiPdf, jobTailoredPdf]) {
+      writeSyntheticPdf(f, 'Built Node.js and TypeScript distributed systems. Shipped API gateway handling 1200 requests per second.');
     }
 
     registerOwnerCvVersionForWorkspace(work, {
       cv_version_id: 'cv-owner-generic-v1',
       label: 'Generic Fullstack Resume',
       kind: 'generic',
-      file: 'logs/resumes/base-generic/resume.html',
+      file: 'logs/resumes/base-generic/resume.pdf',
       persona_id: 'fullstack',
       language: 'en',
       hygiene_score: 88,
@@ -2352,7 +2366,7 @@ test('15. Stage 6 (T12.3): Context-aware owner CV selection, cv-* folder collisi
       cv_version_id: 'cv-owner-ai-v2',
       label: 'AI Engineer Persona Resume',
       kind: 'generic',
-      file: 'logs/resumes/base-ai/resume.html',
+      file: 'logs/resumes/base-ai/resume.pdf',
       version_number: 2,
       persona_id: 'ai-engineer',
       language: 'en',
@@ -2404,7 +2418,7 @@ test('15. Stage 6 (T12.3): Context-aware owner CV selection, cv-* folder collisi
       matched_skills: ['TypeScript', 'Node.js'],
     }, { home, sourceRoot: REPO_ROOT, nowIso });
 
-    const jobFolder = path.dirname(jobTailoredHtml);
+    const jobFolder = path.dirname(jobTailoredPdf);
     // Missing tailoring-notes.md -> must fail when require_ready=true
     assert.throws(
       () => prepareApplicationPackage(work, { job_id: 'gh:201' }, { home, nowIso }),
@@ -2428,6 +2442,7 @@ test('15. Stage 6 (T12.3): Context-aware owner CV selection, cv-* folder collisi
     );
 
     // Clean artifacts -> prepareApplicationPackage succeeds, transitions to status="prepared", links cv_version_id & cv_tailoring
+    writeSyntheticPdf(path.join(jobFolder, 'resume.pdf'), 'Built Node.js and TypeScript distributed systems.');
     fs.writeFileSync(path.join(jobFolder, 'resume.txt'), 'Synthetic Candidate\nBuilt Node.js and TypeScript distributed systems.\n');
     fs.writeFileSync(path.join(jobFolder, 'outreach-draft.md'), 'Hi NovaPay team, I applied for the Senior AI Engineer role and built high-throughput Node.js and TypeScript services.');
 
@@ -2435,7 +2450,7 @@ test('15. Stage 6 (T12.3): Context-aware owner CV selection, cv-* folder collisi
       cv_version_id: 'cv-novapay-201',
       label: 'NovaPay Tailored AI Resume',
       kind: 'tailored',
-      file: 'logs/resumes/novapay-senior-ai-engineer-gh-201/resume.html',
+      file: 'logs/resumes/novapay-senior-ai-engineer-gh-201/resume.pdf',
       base_cv_version_id: 'cv-owner-ai-v2',
       persona_id: 'ai-engineer',
       target_role: 'Senior AI Engineer',
@@ -2608,7 +2623,7 @@ test('17. Stage 6 (T12.5): End-to-end CLI workflow (run-start -> run-triage -> r
     const folderRel = computeCanonicalResumeFolderRel('Nova Systems', 'Senior Backend Engineer', 'gh:nova-501');
     const folderAbs = path.join(work, folderRel);
     fs.mkdirSync(folderAbs, { recursive: true });
-    fs.writeFileSync(path.join(folderAbs, 'resume.html'), '<!doctype html><html><body><h1>Synthetic Owner</h1><p>Built Node.js and PostgreSQL backends.</p></body></html>');
+    writeSyntheticPdf(path.join(folderAbs, 'resume.pdf'), 'Built Node.js and PostgreSQL backends.');
     fs.writeFileSync(path.join(folderAbs, 'resume.txt'), 'Synthetic Owner\nBuilt Node.js and PostgreSQL backends.\n');
     fs.writeFileSync(path.join(folderAbs, 'tailoring-notes.md'), '# Tailoring Notes\n- Highlighted Node.js and PostgreSQL.\n');
 
@@ -2617,7 +2632,7 @@ test('17. Stage 6 (T12.5): End-to-end CLI workflow (run-start -> run-triage -> r
       '--id', 'cv-nova-501',
       '--label', 'Nova Senior Backend Tailored CV',
       '--kind', 'tailored',
-      '--file', `${folderRel}/resume.html`,
+      '--file', `${folderRel}/resume.pdf`,
       '--persona', 'backend',
       '--target-role', 'Senior Backend Engineer',
       '--target-job-id', 'gh:nova-501',
@@ -2777,7 +2792,7 @@ test('18. Stage 7 (T13): Regression tests for CV attribution parity, confirm-sub
     const folderRel = computeCanonicalResumeFolderRel('SyncSafe Labs', 'Backend Engineer', 'gh:t13-1');
     const folderAbs = path.join(work, folderRel);
     fs.mkdirSync(folderAbs, { recursive: true });
-    fs.writeFileSync(path.join(folderAbs, 'resume.html'), '<!doctype html><html><body><h1>Synthetic Owner</h1><p>Built reliable APIs.</p></body></html>');
+    writeSyntheticPdf(path.join(folderAbs, 'resume.pdf'), 'Built reliable APIs.');
     fs.writeFileSync(path.join(folderAbs, 'tailoring-notes.md'), '# Notes\n- Emphasized Node.js.\n');
 
     const prep1 = prepareApplicationPackage(work, { job_id: 'gh:t13-1' }, { home, nowIso });
@@ -2801,7 +2816,7 @@ test('18. Stage 7 (T13): Regression tests for CV attribution parity, confirm-sub
       cv_version_id: 'cv-root-tailored-v1',
       label: 'Root Tailored CV',
       kind: 'tailored',
-      file: `${folderRel}/resume.html`,
+      file: `${folderRel}/resume.pdf`,
       link_job_id: 'gh:t13-1',
     }, { home, nowIso });
     const afterLink = readValidatedApplicationsLedger(work, { home }).records.find(r => r.job_id === 'gh:t13-1');

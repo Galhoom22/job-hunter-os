@@ -158,19 +158,13 @@ function setupReviewedJob(ws, {
   ]);
   const triageId = up.touched_ids[0];
   setTriageDecision(ws, { id: triageId, decision: 'shortlisted' });
-  const fakePdfRenderer = ({ pdfPath }) => {
-    fs.writeFileSync(pdfPath, '%PDF-1.4\n' + '0'.repeat(240) + '\n%%EOF\n', 'utf8');
-  };
-  startApplicationPreparation(
-    ws,
-    { id: triageId, generatePdf: withPdf },
-    withPdf ? { renderPdfImpl: fakePdfRenderer } : { detectBrowserImpl: () => null },
-  );
-  const rev = reviewAndCorrectTriagePreparation(
-    ws,
-    { id: triageId, markReviewed: true, generatePdf: withPdf },
-    withPdf ? { renderPdfImpl: fakePdfRenderer } : { detectBrowserImpl: () => null },
-  );
+  startApplicationPreparation(ws, { id: triageId, preferPdfEngine: 'native' });
+  const rev = reviewAndCorrectTriagePreparation(ws, { id: triageId, markReviewed: true, preferPdfEngine: 'native' });
+  if (!withPdf && rev.package?.manifest?.artifacts?.resume_pdf) {
+    const pdfAbs = path.join(ws, rev.package.manifest.artifacts.resume_pdf);
+    if (fs.existsSync(pdfAbs)) fs.unlinkSync(pdfAbs);
+    rev.package.manifest.artifacts.resume_pdf = null;
+  }
   return { triageId, rev };
 }
 
@@ -309,12 +303,16 @@ test('2. Field mapper separates verified/inferred/unverified answers, leaves unk
 
     // PDF-only file input refuses to attach original CV when resume.pdf wasn't generated
     assert.equal(bySel['#resume_pdf'].fillable, false);
-    assert.match(bySel['#resume_pdf'].skip_reason, /refusing to attach original CV/i);
+    assert.match(bySel['#resume_pdf'].skip_reason, /original CV attachment are strictly disabled/i);
 
-    // HTML-accepting input attaches ONLY the job-specific reviewed resume.html inside manifest.folder_rel
-    assert.equal(bySel['#resume_html'].fillable, true);
-    assert.equal(bySel['#resume_html'].upload_artifact.filename, 'resume.html');
-    assert.ok(bySel['#resume_html'].upload_artifact.rel_path.startsWith(rev.package.folder_rel));
+    // Strict PDF-only contract: HTML-accepting input also refuses HTML/Markdown fallbacks when resume.pdf is missing
+    assert.equal(bySel['#resume_html'].fillable, false);
+    assert.match(bySel['#resume_html'].skip_reason, /HTML\/Markdown fallback/i);
+
+    // HTML-only accept input strictly refuses PDF-only artifact under PDF-only contract
+    const htmlOnlySelect = selectReviewedCvArtifactForUpload(ws, rev.package, '.html,.md');
+    assert.equal(htmlOnlySelect.ok, false);
+    assert.equal(htmlOnlySelect.code, 'unsupported_cv_format');
 
     // Verify selectReviewedCvArtifactForUpload refuses any artifact outside package folder
     const badPkg = { manifest: { folder_rel: rev.package.folder_rel, artifacts: { resume_pdf: 'context/cv.md' } } };
@@ -688,4 +686,479 @@ test('5. Mission Control UI endpoints & CLI `veycraft assist --review-only` expo
   const cliData = JSON.parse(cliRes.stdout);
   assert.equal(cliData.exists, true);
   assert.equal(cliData.submission_authorized, false);
+});
+
+test('6. Phase 2 guided-fill enforces blocker classification, targetId preservation, --require-pdf/--expected-sha256, and fail-closed upload verification', async (t) => {
+  const ws = makeTempWs();
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  writeFullCandidateWorkspace(ws, { answersVerified: true, resumeVerified: true });
+  const { triageId, rev } = setupReviewedJob(ws, { withPdf: true });
+  const jobUrl = 'https://boards.greenhouse.io/acmecloud/jobs/554433';
+
+  // 1. Classify blockers cleanly: captcha_detected, mfa_required, login_wall, cross_origin_iframe
+  for (const [snapExtra, expectedBlocker] of [
+    [{ auth_or_challenge_detected: 'captcha', blockers: ['captcha_detected'] }, 'captcha_detected'],
+    [{ auth_or_challenge_detected: 'mfa', blockers: ['mfa_required'] }, 'mfa_required'],
+    [{ auth_or_challenge_detected: 'login', blockers: ['login_wall'] }, 'login_wall'],
+  ]) {
+    const res = verifyGuidedFillPreflight(ws, {
+      id: triageId,
+      activeSnapshot: { url: jobUrl, title: 'Acme Cloud', fields: [], ...snapExtra },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.paused_auth, true);
+    assert.equal(res.blocker_type, expectedBlocker);
+  }
+
+  const iframeBlock = verifyGuidedFillPreflight(ws, {
+    id: triageId,
+    activeSnapshot: {
+      url: jobUrl,
+      title: 'Acme Cloud',
+      fields: [],
+      frames: [{ same_origin: false, src: 'https://boards.greenhouse.io/embed/job_app?for=acme' }],
+      blockers: ['cross_origin_iframe'],
+    },
+  });
+  assert.equal(iframeBlock.ok, false);
+  assert.equal(iframeBlock.code, 'cross_origin_iframe');
+  assert.equal(iframeBlock.blocker_type, 'cross_origin_iframe');
+
+  // 2. Stop fail-closed if resume upload returns upload_unconfirmed (never marks filled_pending_review)
+  const seenCalls = [];
+  const unconfRun = await runGuidedFormFill(ws, { id: triageId }, {
+    cdpRunnerImpl: async (args) => {
+      seenCalls.push(args);
+      if (args[0] === 'snapshot') {
+        return {
+          exitCode: 0,
+          data: {
+            ok: true,
+            target_id: 'TAB-LOCK-77',
+            url: jobUrl,
+            title: 'Acme Cloud — Senior Backend Engineer',
+            fields: [
+              { selector: '#resume', tag: 'input', type: 'file', label: 'Resume PDF', value: '', accept: '.pdf', required: true },
+              { selector: '#email', tag: 'input', type: 'email', label: 'Email', value: '', required: true },
+            ],
+          },
+        };
+      }
+      if (args[0] === 'upload') {
+        assert.ok(args.includes('--require-pdf'));
+        assert.ok(args.includes('--expected-sha256'));
+        assert.ok(args.includes('--target-id') && args.includes('TAB-LOCK-77'));
+        return {
+          exitCode: 1,
+          data: {
+            ok: false,
+            uploaded: false,
+            upload_state: 'upload_unconfirmed',
+            error: 'DOM confirmation missing',
+          },
+        };
+      }
+      throw new Error(`Unexpected fill after unconfirmed upload: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(unconfRun.ok, false);
+  assert.equal(unconfRun.status, 'upload_blocked');
+  assert.equal(unconfRun.upload_state, 'upload_unconfirmed');
+  assert.equal(unconfRun.target_id, 'TAB-LOCK-77');
+  assert.equal(seenCalls.some(c => c[0] === 'fill'), false, 'Must not continue filling or reach review when upload is unconfirmed');
+
+  // 3. Propagates locked target_id to every fill & post-fill snapshot, classifies unexpected_required_field & unsupported_control
+  const verifiedCalls = [];
+  let postUploadDone = false;
+  const okRun = await runGuidedFormFill(ws, { id: triageId, fieldOverrides: { '#custom_widget': 'UTC' } }, {
+    cdpRunnerImpl: async (args) => {
+      verifiedCalls.push(args);
+      if (args[0] === 'snapshot') {
+        return {
+          exitCode: 0,
+          data: {
+            ok: true,
+            target_id: 'TAB-LOCK-88',
+            url: jobUrl,
+            title: 'Acme Cloud — Senior Backend Engineer',
+            fields: [
+              { selector: '#resume', tag: 'input', type: 'file', label: 'Resume PDF', value: postUploadDone ? 'resume.pdf' : '', accept: '.pdf', required: true },
+              { selector: '#email', tag: 'input', type: 'email', label: 'Email', value: postUploadDone ? 'nadia.mansour@example.org' : '', required: true },
+              { selector: '#custom_widget', tag: 'select', type: 'select', label: 'Preferred timezone', value: '', required: true },
+              { selector: '#unknown_req', tag: 'input', type: 'text', label: 'Security clearance tier', value: '', required: true },
+            ],
+          },
+        };
+      }
+      if (args[0] === 'upload') {
+        assert.equal(args[args.indexOf('--target-id') + 1], 'TAB-LOCK-88');
+        postUploadDone = true;
+        return {
+          exitCode: 0,
+          data: {
+            ok: true,
+            uploaded: true,
+            upload_state: 'upload_verified',
+            dom_confirmed: true,
+            method: 'direct_file_input',
+          },
+        };
+      }
+      if (args[0] === 'fill') {
+        assert.equal(args[args.indexOf('--target-id') + 1], 'TAB-LOCK-88');
+        if (args[1] === '#custom_widget') {
+          return { exitCode: 1, data: { ok: false, blocked_by: 'unsupported_control', error: 'Option not present in custom widget' } };
+        }
+        return { exitCode: 0, data: { ok: true, method: 'insertText' } };
+      }
+      throw new Error(`Unexpected command ${args.join(' ')}`);
+    },
+  });
+  assert.equal(okRun.ok, true, JSON.stringify(okRun));
+  assert.equal(okRun.review.target_id, 'TAB-LOCK-88');
+  assert.equal(okRun.review.attached_cv.upload_state, 'upload_verified');
+  assert.equal(okRun.review.attached_cv.sha256, rev.package.manifest.pdf.sha256);
+  assert.equal(okRun.review.unexpected_required_fields.length, 1);
+  assert.ok(okRun.review.blockers.includes('unexpected_required_field'));
+  assert.ok(okRun.review.blockers.includes('unsupported_control'));
+
+  // 4. Tampering with PDF after manifest generation triggers SHA-256 rejection
+  const pdfAbs = path.join(ws, rev.package.manifest.artifacts.resume_pdf);
+  fs.writeFileSync(pdfAbs, '%PDF-1.4\n% tampered bytes\n%%EOF\n', 'utf8');
+  const { selectReviewedCvArtifactForUpload } = await import(pathToFileURL(path.join(BIN_DIR, 'guided-fill.mjs')).href);
+  const tampered = selectReviewedCvArtifactForUpload(ws, rev.package, '.pdf');
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.code, 'upload_rejected');
+});
+
+test('7. Phase 2 Real Headless Chrome Blocker Detection: CAPTCHA, MFA, Login wall, Cross-origin iframe, Unexpected mandatory field & Unsupported control', async (t) => {
+  const chromeBin = detectHeadlessBrowser();
+  if (!chromeBin) {
+    t.skip('No local Chrome/Chromium/Edge binary available on this machine.');
+    return;
+  }
+
+  await withChromeTestLock('guided-fill-phase2-blockers', async () => {
+    const ws = makeTempWs('veycraft-gf-blockers-');
+    const fakeHome = makeTempWs('veycraft-gf-blockers-home-');
+    let mainServer = null;
+    let crossOriginServer = null;
+    let headless = null;
+    let submitCount = 0;
+
+    try {
+      writeFullCandidateWorkspace(ws, { answersVerified: true, resumeVerified: true });
+
+      crossOriginServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body><form><input type="text" name="embedded" /></form></body></html>');
+      });
+      await new Promise((resolve) => crossOriginServer.listen(0, '127.0.0.1', resolve));
+      const crossPort = crossOriginServer.address().port;
+
+      mainServer = http.createServer((req, res) => {
+        const p = (req.url || '/').split('?')[0];
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (p === '/submit-sink') {
+          submitCount++;
+          res.end('<h1>Submitted</h1>');
+          return;
+        }
+        if (p === '/apply/captcha') {
+          res.end('<!doctype html><html><head><title>Verify</title></head><body><div class="g-recaptcha">Please verify you are human (CAPTCHA)</div><form><input name="email" type="email" /></form></body></html>');
+          return;
+        }
+        if (p === '/apply/mfa') {
+          res.end('<!doctype html><html><head><title>Two-Factor Authentication</title></head><body><h1>Two-Factor Authentication</h1><form><label for="otp">Enter 6-digit verification code</label><input id="otp" name="otp" autocomplete="one-time-code" type="text" /></form></body></html>');
+          return;
+        }
+        if (p === '/login') {
+          res.end('<!doctype html><html><head><title>Sign in</title></head><body><h1>Sign in to continue</h1><form><label for="pw">Password</label><input id="pw" name="password" type="password" /></form></body></html>');
+          return;
+        }
+        if (p === '/apply/iframe') {
+          res.end(`<!doctype html><html><head><title>Embedded ATS</title></head><body><h1>Application Portal</h1><iframe src="http://127.0.0.1:${crossPort}/embed"></iframe></body></html>`);
+          return;
+        }
+        res.end(`<!doctype html><html><head><title>Acme Cloud — Senior Backend Engineer</title></head><body>
+          <form id="app-form" action="/submit-sink" method="POST">
+            <label for="resume">Resume PDF</label>
+            <input id="resume" name="resume" type="file" accept=".pdf" required />
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" required />
+            <label for="timezone_sel">Preferred Timezone</label>
+            <select id="timezone_sel" name="timezone_sel" required>
+              <option value="">Select</option>
+              <option value="EST">EST</option>
+            </select>
+            <label for="clearance">Security Clearance Tier</label>
+            <input id="clearance" name="clearance" type="text" required />
+            <button id="submit_app" type="submit">Submit Application</button>
+          </form>
+        </body></html>`);
+      });
+      await new Promise((resolve) => mainServer.listen(0, '127.0.0.1', resolve));
+      const mainPort = mainServer.address().port;
+      const baseApplyUrl = `http://127.0.0.1:${mainPort}/apply`;
+      const { triageId } = setupReviewedJob(ws, { withPdf: true, url: baseApplyUrl });
+
+      const cdpPort = await getFreePort();
+      headless = await launchIsolatedHeadlessChrome({
+        browserBin: chromeBin,
+        profileDir: path.join(ws, 'workspace', '.chrome-profile'),
+        port: cdpPort,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: ws,
+      });
+
+      const runBlockerCheck = async (targetPath) => {
+        const pageUrl = `http://127.0.0.1:${mainPort}${targetPath}`;
+        const opened = await runCdpCli(ws, ['open', pageUrl, '--port', String(cdpPort), '--no-launch', '--json'], {
+          home: fakeHome,
+          allowLoopbackNav: true,
+        });
+        assert.equal(opened.exitCode, 0, JSON.stringify(opened.data));
+        return await runGuidedFormFill(ws, {
+          id: triageId,
+          port: cdpPort,
+          targetId: opened.data.target_id,
+          allowLoopback: true,
+        }, { home: fakeHome });
+      };
+
+      // 1. Real Chrome CAPTCHA blocker
+      const cap = await runBlockerCheck('/apply/captcha');
+      assert.equal(cap.ok, false);
+      assert.equal(cap.status, 'paused_auth_required');
+      assert.equal(cap.code, 'auth_or_challenge_handoff');
+      assert.equal(cap.blocker_type, 'captcha_detected');
+      assert.equal(cap.submitted, false);
+
+      // 2. Real Chrome MFA blocker
+      const mfa = await runBlockerCheck('/apply/mfa');
+      assert.equal(mfa.ok, false);
+      assert.equal(mfa.status, 'paused_auth_required');
+      assert.equal(mfa.code, 'auth_or_challenge_handoff');
+      assert.equal(mfa.blocker_type, 'mfa_required');
+      assert.equal(mfa.submitted, false);
+
+      // 3. Real Chrome Login wall blocker
+      const login = await runBlockerCheck('/login');
+      assert.equal(login.ok, false);
+      assert.equal(login.status, 'paused_auth_required');
+      assert.equal(login.code, 'auth_or_challenge_handoff');
+      assert.equal(login.blocker_type, 'login_wall');
+      assert.equal(login.submitted, false);
+
+      // 4. Real Chrome Cross-origin iframe blocker (main frame empty, iframe on distinct port)
+      const iframe = await runBlockerCheck('/apply/iframe');
+      assert.equal(iframe.ok, false);
+      assert.equal(iframe.status, 'preflight_blocked');
+      assert.equal(iframe.code, 'cross_origin_iframe');
+      assert.equal(iframe.blocker_type, 'cross_origin_iframe');
+      assert.equal(iframe.cross_origin_frames?.length, 1);
+      assert.equal(iframe.submitted, false);
+
+      // 5 & 6. Real Chrome Unexpected Mandatory Field (#clearance) + Unsupported Control (#timezone_sel missing 'CET')
+      const openedForm = await runCdpCli(ws, ['open', baseApplyUrl, '--port', String(cdpPort), '--no-launch', '--json'], {
+        home: fakeHome,
+        allowLoopbackNav: true,
+      });
+      assert.equal(openedForm.exitCode, 0);
+      const formRes = await runGuidedFormFill(ws, {
+        id: triageId,
+        port: cdpPort,
+        targetId: openedForm.data.target_id,
+        fieldOverrides: { '#timezone_sel': 'CET' },
+        allowLoopback: true,
+      }, { home: fakeHome });
+
+      assert.equal(formRes.ok, true, JSON.stringify(formRes));
+      assert.equal(formRes.status, 'filled_pending_review');
+      assert.equal(formRes.submission_authorized, false);
+      assert.equal(formRes.submitted, false);
+      assert.equal(formRes.review.attached_cv.upload_state, 'upload_verified');
+      assert.equal(formRes.review.attached_cv.verification_scope, 'browser_input_selected_pending_submit');
+      assert.equal(formRes.review.attached_cv.input_file_selected, true);
+      assert.equal(formRes.review.attached_cv.visible_attachment_confirmed, false);
+      assert.equal(formRes.review.attached_cv.server_receipt_verified, false);
+      assert.ok(formRes.review.blockers.includes('unexpected_required_field'), `Expected unexpected_required_field in ${JSON.stringify(formRes.review.blockers)}`);
+      assert.ok(formRes.review.blockers.includes('unsupported_control'), `Expected unsupported_control in ${JSON.stringify(formRes.review.blockers)}`);
+      assert.equal(formRes.review.unexpected_required_fields.some(f => f.selector === '#clearance'), true);
+      assert.equal(submitCount, 0);
+    } finally {
+      if (headless && typeof headless.close === 'function') {
+        await headless.close().catch(() => {});
+      }
+      if (mainServer) await new Promise((resolve) => mainServer.close(resolve)).catch(() => {});
+      if (crossOriginServer) await new Promise((resolve) => crossOriginServer.close(resolve)).catch(() => {});
+      await new Promise(r => setTimeout(r, 250));
+      try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+      try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
+  });
+});
+
+test('7. Phase 2 Real Chrome Blocker Detection: CAPTCHA, MFA, login wall, cross-origin iframe, unexpected required field & unsupported control', async (t) => {
+  const browserBin = detectHeadlessBrowser();
+  if (!browserBin) {
+    t.skip('No local Chrome/Chromium/Edge executable found on PATH.');
+    return;
+  }
+
+  await withChromeTestLock('guided-fill-phase2-blockers-e2e', async () => {
+    const ws = makeTempWs('veycraft-p2-blockers-');
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-p2-home-'));
+    const profileDir = path.join(ws, 'workspace', '.chrome-profile');
+    let mainServer = null;
+    let embedServer = null;
+    let browserHandle = null;
+    let cdpPort = null;
+    let serverSubmissions = 0;
+
+    try {
+      writeFullCandidateWorkspace(ws, { answersVerified: true, resumeVerified: true });
+
+      embedServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><body><form><input id="embed_email" type="email" /></form></body></html>');
+      });
+      await new Promise(resolve => embedServer.listen(0, '127.0.0.1', resolve));
+      const embedPort = embedServer.address().port;
+
+      mainServer = http.createServer((req, res) => {
+        const u = (req.url || '/').split('?')[0];
+        if (u === '/submitted') {
+          serverSubmissions++;
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>Submitted</h1>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (u === '/apply/captcha') {
+          res.end('<!doctype html><html><head><title>Challenge</title></head><body><h1>Verify you are human</h1><div class="g-recaptcha">reCAPTCHA challenge</div><form><input id="email" type="email" /></form></body></html>');
+          return;
+        }
+        if (u === '/apply/mfa') {
+          res.end('<!doctype html><html><head><title>Verification Required</title></head><body><h1>Two-Factor Authentication</h1><label for="otp">Enter 6-digit verification code</label><input id="otp" name="otp" type="text" autocomplete="one-time-code" /></body></html>');
+          return;
+        }
+        if (u === '/login') {
+          res.end('<!doctype html><html><head><title>Sign in</title></head><body><h1>Sign in to continue</h1><form><input type="email" name="user" /><input type="password" name="password" /><button type="submit">Sign In</button></form></body></html>');
+          return;
+        }
+        if (u === '/apply/iframe') {
+          res.end(`<!doctype html><html><head><title>Embedded ATS</title></head><body><iframe id="ats_frame" src="http://127.0.0.1:${embedPort}/embed"></iframe></body></html>`);
+          return;
+        }
+        if (u === '/apply/controls') {
+          res.end(`<!doctype html><html><head><title>Acme Cloud — Senior Backend Engineer</title></head><body>
+            <form id="app" action="/submitted" method="POST">
+              <label for="resume">Resume PDF</label>
+              <input id="resume" name="resume" type="file" accept=".pdf" required />
+              <label for="email">Email</label>
+              <input id="email" name="email" type="email" required />
+              <label for="custom_timezone">Preferred Timezone</label>
+              <select id="custom_timezone" name="custom_timezone" required>
+                <option value="">Select</option>
+                <option value="EST">EST</option>
+              </select>
+              <label for="unexpected_clearance">Security Clearance Tier</label>
+              <input id="unexpected_clearance" name="unexpected_clearance" type="text" required />
+              <button id="submit_app" type="submit">Submit Application</button>
+            </form>
+          </body></html>`);
+          return;
+        }
+        res.end('<html><body>OK</body></html>');
+      });
+      await new Promise(resolve => mainServer.listen(0, '127.0.0.1', resolve));
+      const mainPort = mainServer.address().port;
+
+      cdpPort = await getFreePort();
+      browserHandle = await launchIsolatedHeadlessChrome({
+        browserBin,
+        profileDir,
+        port: cdpPort,
+        closeCdpBrowserImpl: closeCdpBrowser,
+        root: ws,
+        home: fakeHome,
+      });
+
+      const registerPreparedJob = (titleSuffix, jobUrl) => {
+        const up = upsertDiscoveredJobs(ws, [{
+          title: 'Senior Backend Engineer',
+          company: `Acme ${titleSuffix}`,
+          url: jobUrl,
+          location: 'Remote',
+          required_skills: ['Node.js', 'TypeScript'],
+          description: 'Node.js TypeScript PostgreSQL backend role.',
+        }], { home: fakeHome });
+        const id = up.touched_ids[0];
+        setTriageDecision(ws, { id, decision: 'shortlisted' }, { home: fakeHome });
+        startApplicationPreparation(ws, { id, preferPdfEngine: 'native' }, { home: fakeHome });
+        reviewAndCorrectTriagePreparation(ws, { id, markReviewed: true, preferPdfEngine: 'native' }, { home: fakeHome });
+        return id;
+      };
+
+      const checkBlockedPage = async (label, pageUrl, expectedStatus, expectedCode, expectedBlocker) => {
+        const jobId = registerPreparedJob(label, pageUrl);
+        const opened = await runCdpCli(ws, [
+          'open', pageUrl, '--port', String(cdpPort), '--no-launch', '--json',
+        ], { home: fakeHome, allowLoopbackNav: true });
+        assert.equal(opened.exitCode, 0, JSON.stringify(opened.data));
+        const res = await runGuidedFormFill(ws, {
+          id: jobId,
+          port: cdpPort,
+          targetId: opened.data.target_id,
+          allowLoopback: true,
+        }, { home: fakeHome });
+        assert.equal(res.ok, false, `Expected ${expectedBlocker} to block cleanly: ${JSON.stringify(res)}`);
+        assert.equal(res.status, expectedStatus);
+        assert.equal(res.code, expectedCode);
+        assert.equal(res.blocker_type, expectedBlocker);
+        assert.equal(res.submitted, false);
+      };
+
+      await checkBlockedPage('CaptchaCo', `http://127.0.0.1:${mainPort}/apply/captcha`, 'paused_auth_required', 'auth_or_challenge_handoff', 'captcha_detected');
+      await checkBlockedPage('MfaCo', `http://127.0.0.1:${mainPort}/apply/mfa`, 'paused_auth_required', 'auth_or_challenge_handoff', 'mfa_required');
+      await checkBlockedPage('LoginCo', `http://127.0.0.1:${mainPort}/login`, 'paused_auth_required', 'auth_or_challenge_handoff', 'login_wall');
+      await checkBlockedPage('IframeCo', `http://127.0.0.1:${mainPort}/apply/iframe`, 'preflight_blocked', 'cross_origin_iframe', 'cross_origin_iframe');
+
+      // Unexpected mandatory field + unsupported control in real Chrome ATS form
+      const ctrlUrl = `http://127.0.0.1:${mainPort}/apply/controls`;
+      const ctrlJobId = registerPreparedJob('Cloud', ctrlUrl);
+      const ctrlOpen = await runCdpCli(ws, [
+        'open', ctrlUrl, '--port', String(cdpPort), '--no-launch', '--json',
+      ], { home: fakeHome, allowLoopbackNav: true });
+      assert.equal(ctrlOpen.exitCode, 0, JSON.stringify(ctrlOpen.data));
+      const ctrlRes = await runGuidedFormFill(ws, {
+        id: ctrlJobId,
+        port: cdpPort,
+        targetId: ctrlOpen.data.target_id,
+        fieldOverrides: { '#custom_timezone': 'CET' },
+        allowLoopback: true,
+      }, { home: fakeHome });
+      assert.equal(ctrlRes.ok, true, JSON.stringify(ctrlRes));
+      assert.equal(ctrlRes.status, 'filled_pending_review');
+      assert.equal(ctrlRes.submitted, false);
+      assert.equal(ctrlRes.review.attached_cv.upload_state, 'upload_verified');
+      assert.equal(ctrlRes.review.attached_cv.verification_scope, 'browser_input_selected_pending_submit');
+      assert.equal(ctrlRes.review.attached_cv.input_file_selected, true);
+      assert.equal(ctrlRes.review.attached_cv.visible_attachment_confirmed, false);
+      assert.equal(ctrlRes.review.attached_cv.server_receipt_verified, false);
+      assert.ok(ctrlRes.review.blockers.includes('unexpected_required_field'));
+      assert.ok(ctrlRes.review.blockers.includes('unsupported_control'));
+      assert.equal(ctrlRes.review.unexpected_required_fields.length, 1);
+      assert.equal(ctrlRes.review.unexpected_required_fields[0].selector, '#unexpected_clearance');
+      assert.equal(serverSubmissions, 0);
+    } finally {
+      if (browserHandle) await browserHandle.close().catch(() => {});
+      if (mainServer) await new Promise(resolve => mainServer.close(resolve)).catch(() => {});
+      if (embedServer) await new Promise(resolve => embedServer.close(resolve)).catch(() => {});
+      await new Promise(r => setTimeout(r, 300));
+      try { fs.rmSync(ws, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+      try { fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 }); } catch { /* ignore */ }
+    }
+  });
 });

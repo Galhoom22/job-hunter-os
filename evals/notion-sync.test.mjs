@@ -19,6 +19,10 @@ const BIN_DIR = path.dirname(CLI);
 const REPO_ROOT = path.resolve(BIN_DIR, '..');
 
 const {
+  renderNativeAsciiPdfBuffer,
+} = await import(pathToFileURL(path.join(BIN_DIR, 'pdf-engine.mjs')).href);
+
+const {
   NOTION_DATABASE_SCHEMAS,
   NOTION_SYNC_ELIGIBLE_STATUSES,
   RECONCILE_FILTER_PROPERTY_BY_DB,
@@ -3447,7 +3451,12 @@ test('26. Stage 7 (T13): T12-generated applications + daily_runs Notion sync com
 
     const prepDir = path.join(work, 'logs', 'resumes', 'aurora-cloud-staff-engineer-gh-t13-sync-1');
     fs.mkdirSync(prepDir, { recursive: true });
-    fs.writeFileSync(path.join(prepDir, 'resume.html'), '<!doctype html><html><body><h1>Synthetic Owner</h1><p>TypeScript</p></body></html>');
+    fs.writeFileSync(path.join(prepDir, 'resume.pdf'), renderNativeAsciiPdfBuffer({
+      headline: 'Synthetic Owner',
+      summary: 'Built TypeScript services.',
+      skills: ['TypeScript', 'Node.js'],
+      experience: [{ title: 'Staff Engineer', company: 'Aurora Cloud', date_range: '2022-01 - Present', bullets: ['Built TypeScript services.'] }],
+    }));
     fs.writeFileSync(path.join(prepDir, 'tailoring-notes.md'), '# Tailoring\n- Focused on TypeScript.\n');
 
     const rPrep = runVeycraftCli(['career', 'prepare', '--job-id', 'gh:t13-sync-1', '--json'], { cwd: work, home });

@@ -74,13 +74,6 @@ import {
   runJobTriageCli,
 } from './job-triage.mjs';
 import {
-  runGuidedFillCli,
-} from './guided-fill.mjs';
-import {
-  runReceiptCli,
-  runFollowUpCli,
-} from './post-submit.mjs';
-import {
   normalizePathForCompare,
   isSamePath,
   isObj,
@@ -144,6 +137,7 @@ let resumeArgs = [];
 let matchArgs = [];
 let triageArgs = [];
 let assistArgs = [];
+let submitArgs = [];
 let receiptArgs = [];
 let followUpArgs = [];
 
@@ -186,6 +180,10 @@ for (let i = 0; i < ARGV.length; i++) {
   }
   if (positional[0] === 'assist') {
     assistArgs = ARGV.slice(i);
+    break;
+  }
+  if (positional[0] === 'submit') {
+    submitArgs = ARGV.slice(i);
     break;
   }
   if (positional[0] === 'receipt') {
@@ -2053,6 +2051,7 @@ Quick Start:
   veycraft match <jd.txt|jd.md|job.json> [--json]  Deterministic structured candidate-to-job matching with provenance & deal-breakers
   veycraft triage <list|show|shortlist|reject|reset|prepare|package|review> [id] [--json] Unified discovery, triage & tailored CV prep workflow
   veycraft assist <triage-job-id> [--port 9222] [--set "<label>=<val>"] [--review-only] [--json] Guided non-submitting browser form-fill & read-back review
+  veycraft submit <id|status|recover> [--approval-token <tok>] [--selector #submit_app] [--json] Guarded idempotent single-application submission
   veycraft receipt <capture|status|recover> <id> [--user-submitted] [--json] Capture post-submit receipt evidence & sync lifecycle
   veycraft followup <list|update> [id] [--status <s|...>] [--date YYYY-MM-DD] [--json] Local follow-up tracking (zero auto-send)
 
@@ -2228,6 +2227,7 @@ try {
     if (res.exitCode !== 0) process.exitCode = res.exitCode;
   }
   else if (command === 'assist') {
+    const { runGuidedFillCli } = await import('./guided-fill.mjs');
     const res = await runGuidedFillCli(ROOT, assistArgs, { home: HOME });
     if (res.json) {
       console.log(JSON.stringify(res.data, null, 2));
@@ -2239,7 +2239,21 @@ try {
     }
     if (res.exitCode !== 0) process.exitCode = res.exitCode;
   }
+  else if (command === 'submit') {
+    const { runSubmitCli } = await import('./submission-engine.mjs');
+    const res = await runSubmitCli(ROOT, submitArgs, { home: HOME });
+    if (res.json) {
+      console.log(JSON.stringify(res.data, null, 2));
+    } else {
+      for (const line of res.lines) {
+        if (res.exitCode !== 0) fail(line);
+        else info(line);
+      }
+    }
+    if (res.exitCode !== 0) process.exitCode = res.exitCode;
+  }
   else if (command === 'receipt') {
+    const { runReceiptCli } = await import('./post-submit.mjs');
     const res = await runReceiptCli(ROOT, receiptArgs, { home: HOME });
     if (res.json) {
       console.log(JSON.stringify(res.data, null, 2));
@@ -2252,6 +2266,7 @@ try {
     if (res.exitCode !== 0) process.exitCode = res.exitCode;
   }
   else if (command === 'followup') {
+    const { runFollowUpCli } = await import('./post-submit.mjs');
     const res = runFollowUpCli(ROOT, followUpArgs, { home: HOME });
     if (res.json) {
       console.log(JSON.stringify(res.data, null, 2));

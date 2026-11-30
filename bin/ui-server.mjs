@@ -678,8 +678,11 @@ export async function startUiServer({
         sendJson(res, 200, {
           ok: true,
           exists: loaded.exists,
+          unified_state: loaded.state?.unified_state || job.unified_state || null,
           job,
           review: loaded.state,
+          consolidated_review: loaded.state?.consolidated_review || null,
+          consolidated_missing_info: loaded.state?.consolidated_missing_info || null,
           receipts: receiptsLoaded.exists ? receiptsLoaded.index : null,
           follow_up: followUpLoaded.exists ? followUpLoaded.follow_up : null,
           submission_authorized: false,

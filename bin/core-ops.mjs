@@ -2154,8 +2154,8 @@ export function verifyArtifactFile(filePath, factsConfig = null) {
   if (ext === '.pdf') {
     if (rawBuf.subarray(0, 5).toString('utf8') !== '%PDF-') {
       errors.push(`${name}: invalid PDF header (does not start with %PDF-)`);
-    } else if (rawBuf.length > 200 * 1024) {
-      warnings.push(`${name}: PDF size is ${Math.round(rawBuf.length / 1024)} KB (target <= 200 KB)`);
+    } else if (rawBuf.length > 5 * 1024 * 1024) {
+      warnings.push(`${name}: PDF size is ${Math.round(rawBuf.length / 1024)} KB (exceeds 5 MB ATS limit)`);
     }
     return { name, errors, warnings };
   }

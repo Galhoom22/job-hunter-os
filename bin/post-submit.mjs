@@ -35,6 +35,10 @@ import {
   normalizeApprovalUrl,
   runCdpCli,
 } from './cdp-ops.mjs';
+import {
+  readApplicationState,
+  saveApplicationState,
+} from './application-state.mjs';
 
 export const RECEIPTS_SCHEMA_VERSION = 1;
 export const FOLLOW_UP_SCHEMA_VERSION = 1;
@@ -77,7 +81,7 @@ const APPLICATION_CONFIRMATION_PATTERNS = [
   /your\s+submission\s+for\s+this\s+(?:role|position|job)\s+(?:has\s+been|was)\s+(?:received|submitted)/i,
 ];
 
-const CONFIRMATION_REF_RE = /\b(?:confirmation|reference|application|tracking|submission)\s*(?:number|num|no\.?|id|code|#)\s*[:#-]?\s*([A-Z0-9][A-Z0-9_-]{3,31})\b/i;
+const CONFIRMATION_REF_RE = /\b(?:(?:confirmation|reference|application|tracking|submission)\s*(?:number|num|no\.?|id|code|ref(?:erence)?|#)|confirmation\s+ref(?:erence)?)\s*[:#-]?\s*([A-Z0-9][A-Z0-9_-]{3,31})\b/i;
 
 const EXPLICIT_FAILURE_PATTERNS = [
   /\b(?:submission\s+failed|failed\s+to\s+submit|could\s+not\s+submit|unable\s+to\s+submit|error\s+submitting)\b/i,
@@ -195,7 +199,7 @@ export function verifyPostSubmitPageIdentity({
         return Boolean(ep && (ap.startsWith(ep) || ep.startsWith(ap)));
       } catch { return false; }
     });
-    if (sameSubpath || (companyKey && hay.includes(companyKey)) || RECEIPT_URL_INDICATOR_RE.test(cleanActive)) {
+    if (sameSubpath || (companyKey && hay.includes(companyKey)) || RECEIPT_URL_INDICATOR_RE.test(cleanActive) || /\/submit(?:ted|[-_]?(?:error|fail))?\b/i.test(cleanActive)) {
       return { ok: true, match_type: sameSubpath ? 'same_host_subpath' : 'same_host_post_submit', matched_url: expectedUrls[0] };
     }
   }
@@ -875,6 +879,32 @@ function executeIdempotentLifecycleSync(root, {
     home,
   });
 
+  // Step 3b: Preserve unified application-state.json compatibility if already present
+  try {
+    const existingAppState = readApplicationState(resolvedRoot, folderRel, { home });
+    if (existingAppState.exists && existingAppState.state) {
+      const prevSt = existingAppState.state;
+      const curStateName = prevSt.current_state;
+      if (curStateName !== 'submitted_confirmed' && bestOutcome && curStateName !== bestOutcome) {
+        const hist = Array.isArray(prevSt.state_history) ? [...prevSt.state_history] : [];
+        hist.push({
+          from: curStateName,
+          to: bestOutcome,
+          at: nowIso,
+          reason: `Observational post-submit receipt sync (${receiptRecord.outcome})`,
+        });
+        saveApplicationState(resolvedRoot, folderRel, {
+          ...prevSt,
+          current_state: bestOutcome,
+          previous_state: curStateName,
+          state_history: hist.slice(-40),
+          active_approval_id: null,
+          updated_at: nowIso,
+        }, { home });
+      }
+    }
+  } catch { /* non-fatal compatibility sync */ }
+
   // Step 4: Initialize follow-up tracking on confirmed submission ONLY using user rule or explicit date (never invented!)
   let followUpRes = null;
   if (bestOutcome === 'submitted_confirmed') {
@@ -988,7 +1018,16 @@ export async function capturePostSubmitReceipt(root, {
   followUpDays = null,
   followUpDate = null,
   snapshotOverride = null,
+  approvalId = null,
+  pdfFilename = null,
+  pdfSha256 = null,
+  payloadSha256 = null,
+  applicationUrl = null,
+  submittedAt = null,
+  attemptIdOverride = null,
+  doNotRetry = null,
   _failAfterSyncStep = null,
+  _failReceiptPersist = false,
 } = {}, {
   home = os.homedir(),
   nowIso = new Date().toISOString(),
@@ -1083,7 +1122,10 @@ export async function capturePostSubmitReceipt(root, {
   // 4. Load existing receipts index -> prevent duplicate receipts & preserve all previous attempts!
   const prevIdxLoaded = readSubmissionReceiptsIndex(resolvedRoot, job.resume_folder, { home });
   const prevAttempts = Array.isArray(prevIdxLoaded.index?.attempts) ? prevIdxLoaded.index.attempts : [];
-  const dupAttempt = prevAttempts.find(a => a.evidence_sha256 === evidenceSha);
+  const dupAttempt = prevAttempts.find(a =>
+    (attemptIdOverride && a.attempt_id === attemptIdOverride) ||
+    a.evidence_sha256 === evidenceSha,
+  );
 
   let attemptRecord;
   let receiptRelPath;
@@ -1097,9 +1139,10 @@ export async function capturePostSubmitReceipt(root, {
     attempts = prevAttempts;
   } else {
     const attemptNumber = prevAttempts.length + 1;
-    const attemptId = `att_${sha256Hex(`${applicationId}:${attemptNumber}:${evidenceSha}`, 10)}`;
+    const attemptId = attemptIdOverride || `att_${sha256Hex(`${applicationId}:${attemptNumber}:${evidenceSha}`, 10)}`;
     const receiptFilename = `receipt-attempt-${attemptNumber}.json`;
     receiptRelPath = `${job.resume_folder}/${receiptFilename}`;
+    const finalUrl = String(liveSnapshot.url || '').trim() || null;
 
     attemptRecord = {
       schema_version: RECEIPTS_SCHEMA_VERSION,
@@ -1110,12 +1153,20 @@ export async function capturePostSubmitReceipt(root, {
       triage_id: job.id,
       company: job.company,
       role_title: job.title,
+      application_url: applicationUrl || job.url || pkg.manifest.job_url || null,
+      submitted_at: submittedAt || nowIso,
       captured_at: nowIso,
-      final_url: String(liveSnapshot.url || '').trim() || null,
+      approval_id: approvalId || null,
+      pdf_filename: pdfFilename || (pkg.manifest?.artifacts?.resume_pdf ? path.basename(pkg.manifest.artifacts.resume_pdf) : null),
+      pdf_sha256: pdfSha256 || pkg.manifest?.pdf?.sha256 || null,
+      payload_sha256: payloadSha256 || null,
+      final_url: finalUrl,
+      confirmation_url: evalRes.confirmed ? finalUrl : null,
       page_title: sanitizeReceiptText(liveSnapshot.title || '', 120),
       page_identity_match: idCheck.match_type,
       outcome: evalRes.outcome,
       confirmed: evalRes.confirmed,
+      do_not_retry: typeof doNotRetry === 'boolean' ? doNotRetry : (evalRes.outcome === 'submitted_confirmed' || evalRes.outcome === 'submitted_unconfirmed' || evalRes.outcome === 'submission_uncertain'),
       confirmation_text: evalRes.confirmation_text,
       confirmation_reference: evalRes.confirmation_reference,
       trustworthy_signals: evalRes.trustworthy_signals,
@@ -1131,6 +1182,10 @@ export async function capturePostSubmitReceipt(root, {
       submission_authorized: false,
       auto_submit: false,
     };
+
+    if (_failReceiptPersist === true) {
+      throw new Error('simulated_receipt_persistence_failure');
+    }
 
     writeAtomic(
       path.join(resolvedRoot, receiptRelPath),

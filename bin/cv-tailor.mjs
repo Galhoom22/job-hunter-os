@@ -1,14 +1,12 @@
-// Zero-dependency Local-First CV Tailoring & Application Preparation Package Engine (P1.4).
-// Uses verified structured resume data (bin/resume-data.mjs) and structured job matching
-// (bin/job-matching.mjs) to generate job-specific HTML/Markdown CV drafts, explain every
-// change with fact provenance, isolate missing/unmet requirements, support user review &
-// corrections without ever modifying the original CV, and never authorize auto-submission.
+// Zero-dependency Local-First PDF-Only CV Tailoring & Application Preparation Package Engine.
+// Uses verified structured resume data (bin/resume-data.mjs), structured job matching
+// (bin/job-matching.mjs), and PDF-only rendering/validation (bin/pdf-engine.mjs) to generate
+// job-specific validated PDF resumes with fact provenance, never persists HTML resume files,
+// supports user review & corrections without ever modifying the original CV, and never authorizes auto-submission.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { isObj, isWithinDir, refuseSymlink, writeAtomic, readFileBoundedSync } from './fs-safety.mjs';
 import {
   extractStructuredResumeData,
@@ -26,12 +24,23 @@ import {
   isThirdPartyCvPath,
   prepareApplicationPackage,
 } from './career-intelligence.mjs';
+import {
+  findLocalPdfBrowser,
+  generateAndValidateResumePdfSync,
+} from './pdf-engine.mjs';
+import {
+  invalidateSubmitApprovalsForJob,
+  normalizePdfBindingPath,
+  transitionApplicationState,
+} from './application-state.mjs';
 
 export const PREP_MANIFEST_SCHEMA_VERSION = 1;
 export const PREP_STATES = Object.freeze([
   'in_progress',
   'needs_user_review',
   'reviewed_ready_for_apply',
+  'resume_generation_failed',
+  'resume_validation_failed',
   'failed',
 ]);
 
@@ -72,58 +81,6 @@ export function stripPrivatePiiForReport(text) {
     .replace(EMAIL_RE, '[redacted-email]')
     .replace(ADDRESS_LINE_RE, '[redacted-private-info]')
     .replace(PHONE_RE, (m) => (m.replace(/\D/g, '').length >= 9 ? '[redacted-phone]' : m));
-}
-
-function findLocalPdfBrowser({ platform = process.platform, env = process.env, home = os.homedir(), existsSync = fs.existsSync } = {}) {
-  const pathMod = platform === 'win32' ? path.win32 : path.posix;
-  const candidates = [];
-  if (platform === 'win32') {
-    const winPF = env.PROGRAMFILES || 'C:\\Program Files';
-    const winPF86 = env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
-    const winLocal = env.LOCALAPPDATA || home;
-    candidates.push(
-      pathMod.join(winPF, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(winPF86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(winLocal, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      pathMod.join(winPF, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      pathMod.join(winPF86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      pathMod.join(winLocal, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    );
-  } else if (platform === 'darwin') {
-    candidates.push(
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    );
-  } else {
-    candidates.push(
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium',
-      '/usr/bin/chromium-browser',
-      '/snap/bin/chromium',
-      '/opt/google/chrome/chrome',
-      '/usr/bin/microsoft-edge',
-    );
-  }
-  return candidates.find((p) => {
-    try { return Boolean(p && existsSync(p)); } catch { return false; }
-  }) || null;
-}
-
-function isValidPdfFile(filePath) {
-  try {
-    if (!fs.existsSync(filePath)) return false;
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size < 100 || st.size > 200 * 1024) return false;
-    const fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(5);
-    fs.readSync(fd, buf, 0, 5, 0);
-    fs.closeSync(fd);
-    return buf.toString('utf8') === '%PDF-';
-  } catch {
-    return false;
-  }
 }
 
 // ---------------- Load Grounded Candidate Source (Strictly Read-Only) ----------------
@@ -535,15 +492,30 @@ export function buildTailoredCvDraft({
     throw new Error(`anti_hallucination_violation: Refusing tailored draft containing unverified/forbidden skills: ${leakedForbidden.map(s => s.original).join(', ')}`);
   }
 
+  // Verified applicant contact block for the PDF deliverable ONLY (never written to privacy-safe JSON/MD reports)
+  const rawContact = isObj(rd.contact) ? rd.contact : {};
+  const draftContact = {
+    name: String(rawContact.name || rd.full_name || rd.name || '').trim() || null,
+    email: String(rawContact.email || rd.email || '').trim() || null,
+    phone: String(rawContact.phone || rd.phone || '').trim() || null,
+    location: String(rawContact.location || rd.location || '').trim() || null,
+  };
+
   return {
     draft: {
       target_company: sanitizeResumeProse(job.company || 'Target Company'),
       target_role: sanitizeResumeProse(job.title || 'Target Role'),
+      contact: draftContact,
       headline: originalHeadline,
       summary: tailoredSummary,
       summary_source: summarySource,
       skills: nextSkillOrder,
       experience: tailoredExperience,
+      projects: Array.isArray(rd.projects) ? rd.projects.map(p => ({
+        title: sanitizeResumeProse(stripPrivatePiiForReport(p.title || p.name || '')),
+        tech: sanitizeResumeProse(stripPrivatePiiForReport(p.tech || (Array.isArray(p.technologies) ? p.technologies.join(', ') : ''))),
+        description: sanitizeResumeProse(stripPrivatePiiForReport(p.description || '')),
+      })).filter(p => p.title) : [],
       education: tailoredEducation,
       verified_links: verifiedLinks,
       user_confirmed_additions: userConfirmedFacts,
@@ -798,61 +770,21 @@ function renderTailoringNotesMarkdown({ draft, matchReport, changeReport, origin
   ].join('\n');
 }
 
-// ---------------- Optional Local Headless PDF Generation ----------------
+// ---------------- Mandatory PDF-Only Generation & Validation ----------------
 
-function tryGenerateLocalPdf(htmlPath, pdfPath, {
-  platform = process.platform,
-  env = process.env,
-  home = os.homedir(),
-  detectBrowserImpl = findLocalPdfBrowser,
-  renderPdfImpl = null,
-} = {}) {
-  if (typeof renderPdfImpl === 'function') {
-    try {
-      renderPdfImpl({ htmlPath, pdfPath });
-      if (isValidPdfFile(pdfPath)) {
-        return { generated: true, path: pdfPath, bytes: fs.lstatSync(pdfPath).size, reason: null };
-      }
-      return { generated: false, path: null, bytes: 0, reason: 'Custom PDF renderer did not produce a valid <=200KB PDF.' };
-    } catch (err) {
-      return { generated: false, path: null, bytes: 0, reason: err instanceof Error ? err.message : String(err) };
-    }
-  }
-  const browser = detectBrowserImpl({ platform, env, home });
-  if (!browser) {
-    return {
-      generated: false,
-      path: null,
-      bytes: 0,
-      reason: 'Local Chrome/Chromium/Edge not detected; HTML and Markdown deliverables were generated cleanly without external dependencies.',
-    };
-  }
-  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-tailor-pdf-'));
-  try {
-    const fileUrl = pathToFileURL(htmlPath).href;
-    spawnSync(
-      browser,
-      [
-        '--headless=new',
-        '--disable-gpu',
-        '--no-pdf-header-footer',
-        `--user-data-dir=${tmpProfile}`,
-        `--print-to-pdf=${pdfPath}`,
-        fileUrl,
-      ],
-      { stdio: 'pipe', timeout: 30000, windowsHide: true },
-    );
-  } finally {
-    try { fs.rmSync(tmpProfile, { recursive: true, force: true }); } catch { /* ignore */ }
-  }
-  if (isValidPdfFile(pdfPath)) {
-    return { generated: true, path: pdfPath, bytes: fs.lstatSync(pdfPath).size, reason: null };
-  }
+function buildPdfValidationExpectations(tailored, candidateSource) {
   return {
-    generated: false,
-    path: null,
-    bytes: 0,
-    reason: 'Headless browser PDF export did not produce a valid <=200KB PDF; HTML and Markdown deliverables remain ready.',
+    email: tailored.draft?.contact?.email || null,
+    phone: tailored.draft?.contact?.phone || null,
+    name: tailored.draft?.contact?.name || null,
+    experience: tailored.draft?.experience || [],
+    projects: tailored.draft?.projects || [],
+    links: tailored.draft?.verified_links || [],
+    forbiddenSkills: [
+      ...(candidateSource.forbidden_skills || []),
+      ...(tailored.change_report?.unmet_requirements?.required_skills || []),
+      ...(tailored.change_report?.unmet_requirements?.preferred_skills || []),
+    ],
   };
 }
 
@@ -864,9 +796,9 @@ export function generateApplicationPreparationPackage(root, {
   linkedApplicationId = null,
   triageId = null,
   folderRel = null,
-  generatePdf = false,
   userCorrections = null,
   markReviewed = false,
+  preferPdfEngine = 'auto',
   nowIso = new Date().toISOString(),
   home = os.homedir(),
   detectBrowserImpl = findLocalPdfBrowser,
@@ -971,6 +903,22 @@ export function generateApplicationPreparationPackage(root, {
     privacy_safe: true,
   };
   writeManifest(baseManifest);
+  invalidateSubmitApprovalsForJob(resolvedRoot, { jobId: linkedJobId, reason: 'resume_package_regenerated' }, { home, nowIso });
+  transitionApplicationState(resolvedRoot, targetFolderRel, {
+    toState: 'resume_preparing',
+    reason: 'Generating and validating tailored PDF resume package.',
+    metadata: {
+      triage_id: triageId || prevManifest?.triage_id || null,
+      job_id: linkedJobId,
+      application_id: linkedApplicationId || prevManifest?.application_id || null,
+      company: job.company || 'Unknown Employer',
+      role_title: job.title || 'Target Role',
+      job_url: job.url || null,
+      pdf_validated: false,
+      pdf_sha256: null,
+      pdf_path: null,
+    },
+  }, { home, nowIso });
 
   try {
     // Run fresh deterministic structured match report (zero PII)
@@ -982,8 +930,7 @@ export function generateApplicationPreparationPackage(root, {
       userCorrections: mergedCorrections,
     });
 
-    const resumeMd = renderTailoredCvMarkdown(tailored.draft);
-    const resumeHtml = renderTailoredCvHtml(tailored.draft);
+    const resumePreviewText = renderTailoredCvMarkdown(tailored.draft);
     const changeReportMd = renderChangeReportMarkdown(tailored.change_report, tailored.provenance_categories);
     const checklistMd = renderMissingInfoChecklistMarkdown(tailored.missing_info_checklist);
     const jdSnapshotMd = renderJobDescriptionSnapshotMarkdown(job);
@@ -1003,8 +950,25 @@ export function generateApplicationPreparationPackage(root, {
       }
     };
 
-    writePkgFile('resume.md', resumeMd);
-    writePkgFile('resume.html', resumeHtml);
+    // Strict PDF-Only Contract: remove legacy HTML/MD resume files ONLY if a prior Veycraft manifest
+    // explicitly recorded them as Veycraft-generated inside logs/resumes/; never delete user-created files.
+    const resumesRootAbs = path.join(resolvedRoot, 'logs', 'resumes');
+    if (isWithinDir(folderAbs, resumesRootAbs) && isObj(prevManifest)) {
+      const priorCompleted = Array.isArray(prevManifest.completed_artifacts) ? prevManifest.completed_artifacts : [];
+      for (const legacyName of ['resume.html', 'resume.md']) {
+        const ownedByPrevManifest =
+          prevManifest.artifacts?.resume_html === `${targetFolderRel}/${legacyName}` ||
+          prevManifest.artifacts?.resume_md === `${targetFolderRel}/${legacyName}` ||
+          priorCompleted.includes(legacyName);
+        if (!ownedByPrevManifest) continue;
+        const legacyPath = path.join(folderAbs, legacyName);
+        if (fs.existsSync(legacyPath)) {
+          refuseSymlink(legacyPath, resolvedRoot, home);
+          try { fs.unlinkSync(legacyPath); } catch { /* ignore */ }
+        }
+      }
+    }
+
     writePkgFile('tailoring-notes.md', tailoringNotesMd);
     writePkgFile('job-description.md', jdSnapshotMd);
     writePkgFile('match-report.json', JSON.stringify({ ...matchReport, privacy_safe: true }, null, 2) + '\n');
@@ -1025,16 +989,54 @@ export function generateApplicationPreparationPackage(root, {
       }, null, 2) + '\n');
     }
 
-    let pdfResult = { generated: false, path: null, bytes: 0, reason: 'PDF export not requested (HTML and Markdown generated).' };
-    if (generatePdf) {
-      pdfResult = tryGenerateLocalPdf(
-        path.join(folderAbs, 'resume.html'),
-        path.join(folderAbs, 'resume.pdf'),
-        { home, detectBrowserImpl, renderPdfImpl },
-      );
-      if (pdfResult.generated) {
-        completedArtifacts.push('resume.pdf');
-      }
+    const pdfPathAbs = path.join(folderAbs, 'resume.pdf');
+    const pdfOutcome = generateAndValidateResumePdfSync({
+      draft: tailored.draft,
+      pdfPath: pdfPathAbs,
+      boundary: resolvedRoot,
+      home,
+      expected: buildPdfValidationExpectations(tailored, candidateSource),
+      preferEngine: preferPdfEngine,
+      detectBrowserImpl,
+      renderPdfImpl,
+    });
+
+    if (!pdfOutcome.ok) {
+      const failState = pdfOutcome.state === 'resume_validation_failed'
+        ? 'resume_validation_failed'
+        : 'resume_generation_failed';
+      const errMsg = `${failState}: ${pdfOutcome.error || 'PDF generation/validation failed.'}`;
+      writeManifest({
+        ...baseManifest,
+        updated_at: nowIso,
+        preparation_state: failState,
+        completed_artifacts: completedArtifacts,
+        pdf: {
+          generated: false,
+          bytes: 0,
+          sha256: null,
+          page_count: 0,
+          engine: pdfOutcome.engine || null,
+          validation_errors: pdfOutcome.validation?.errors || [pdfOutcome.error],
+          reason: pdfOutcome.error,
+        },
+        last_error: errMsg,
+      });
+      transitionApplicationState(resolvedRoot, targetFolderRel, {
+        toState: 'manual_handoff',
+        reason: errMsg,
+        metadata: {
+          pdf_validated: false,
+          pdf_sha256: null,
+          pdf_path: null,
+        },
+      }, { home, nowIso });
+      throw new Error(errMsg);
+    }
+
+    completedArtifacts.push('resume.pdf');
+    if (_failAfterArtifact && _failAfterArtifact === 'resume.pdf') {
+      throw new Error('simulated_interruption_after_resume.pdf');
     }
 
     const isUserReviewed = Boolean(markReviewed);
@@ -1053,9 +1055,7 @@ export function generateApplicationPreparationPackage(root, {
         mergedCorrections.confirmed_facts.length +
         mergedCorrections.removed_skills.length,
       artifacts: {
-        resume_md: `${targetFolderRel}/resume.md`,
-        resume_html: `${targetFolderRel}/resume.html`,
-        resume_pdf: pdfResult.generated ? `${targetFolderRel}/resume.pdf` : null,
+        resume_pdf: `${targetFolderRel}/resume.pdf`,
         tailoring_notes_md: `${targetFolderRel}/tailoring-notes.md`,
         job_description_md: `${targetFolderRel}/job-description.md`,
         match_report_json: `${targetFolderRel}/match-report.json`,
@@ -1066,9 +1066,17 @@ export function generateApplicationPreparationPackage(root, {
         manifest_json: `${targetFolderRel}/preparation-manifest.json`,
       },
       pdf: {
-        generated: pdfResult.generated,
-        bytes: pdfResult.bytes,
-        reason: pdfResult.reason,
+        generated: true,
+        validated: true,
+        engine: pdfOutcome.engine,
+        bytes: pdfOutcome.bytes,
+        sha256: pdfOutcome.sha256,
+        page_count: pdfOutcome.page_count,
+        page_dimensions: pdfOutcome.page_dimensions,
+        link_annotations: pdfOutcome.link_annotations,
+        extracted_chars: pdfOutcome.extracted_chars,
+        extracted_words: pdfOutcome.extracted_words,
+        reason: null,
       },
       provenance_summary: {
         verified_facts_count: tailored.provenance_categories.verified_facts.length,
@@ -1084,13 +1092,35 @@ export function generateApplicationPreparationPackage(root, {
       privacy_safe: true,
     };
     writeManifest(finalManifest);
+    transitionApplicationState(resolvedRoot, targetFolderRel, {
+      toState: 'resume_ready',
+      reason: 'Tailored PDF resume generated and validated.',
+      ctx: {
+        pdf_validated: true,
+        pdf_sha256: pdfOutcome.sha256,
+      },
+      metadata: {
+        triage_id: finalManifest.triage_id,
+        job_id: finalManifest.job_id,
+        application_id: finalManifest.application_id,
+        company: finalManifest.target_company,
+        role_title: finalManifest.target_role,
+        job_url: finalManifest.job_url,
+        pdf_validated: true,
+        pdf_sha256: pdfOutcome.sha256,
+        pdf_path: normalizePdfBindingPath(`${targetFolderRel}/resume.pdf`, resolvedRoot),
+        pdf_bytes: pdfOutcome.bytes,
+        preparation_state: finalPrepState,
+      },
+    }, { home, nowIso });
 
     return {
       ok: true,
       folder_rel: targetFolderRel,
       manifest: finalManifest,
       draft: tailored.draft,
-      resume_md: resumeMd,
+      resume_preview_text: resumePreviewText,
+      extracted_pdf_text: pdfOutcome.validation?.extracted_text || '',
       provenance_categories: tailored.provenance_categories,
       change_report: tailored.change_report,
       missing_info_checklist: tailored.missing_info_checklist,
@@ -1102,13 +1132,18 @@ export function generateApplicationPreparationPackage(root, {
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    writeManifest({
-      ...baseManifest,
-      updated_at: nowIso,
-      preparation_state: 'failed',
-      completed_artifacts: completedArtifacts,
-      last_error: errMsg,
-    });
+    const failState = errMsg.startsWith('resume_validation_failed:')
+      ? 'resume_validation_failed'
+      : (errMsg.startsWith('resume_generation_failed:') ? 'resume_generation_failed' : 'failed');
+    if (failState === 'failed') {
+      writeManifest({
+        ...baseManifest,
+        updated_at: nowIso,
+        preparation_state: 'failed',
+        completed_artifacts: completedArtifacts,
+        last_error: errMsg,
+      });
+    }
     throw err;
   }
 }
@@ -1173,7 +1208,7 @@ export function readPreparationPackage(root, folderRel, { home = os.homedir() } 
     folder_rel: folderRel,
     manifest,
     original_cv_intact: originalCvIntact,
-    resume_md: readOptText('resume.md'),
+    resume_pdf: manifest.artifacts?.resume_pdf || null,
     change_report: readOptJson('change-report.json'),
     missing_info_checklist: readOptJson('missing-info-checklist.json'),
     match_report: readOptJson('match-report.json'),
@@ -1193,7 +1228,7 @@ export function applyUserReviewAndCorrections(root, {
   corrections = {},
   markReviewed = false,
   syncCareerPrepare = false,
-  generatePdf = false,
+  preferPdfEngine = 'auto',
   nowIso = new Date().toISOString(),
   home = os.homedir(),
   detectBrowserImpl = findLocalPdfBrowser,
@@ -1205,9 +1240,9 @@ export function applyUserReviewAndCorrections(root, {
     linkedApplicationId,
     triageId,
     folderRel,
-    generatePdf,
     userCorrections: corrections,
     markReviewed,
+    preferPdfEngine,
     nowIso,
     home,
     detectBrowserImpl,

@@ -21,7 +21,16 @@ import {
   migrateLegacyChromeProfile,
 } from './core-ops.mjs';
 import { evaluatePreSubmitGate } from './career-intelligence.mjs';
-import { isBlockedSsrfUrl, isObj, refuseSymlink, resolveAndValidateSsrfHost, writeAtomic } from './fs-safety.mjs';
+import { isBlockedSsrfUrl, isObj, isWithinDir, refuseSymlink, resolveAndValidateSsrfHost, writeAtomic } from './fs-safety.mjs';
+import {
+  computeApplicationPayloadSha256,
+  extractApplicationOrigin,
+  findApplicationStateByJobId,
+  invalidateSubmitApprovalsForJob,
+  normalizePdfBindingPath,
+  parseExplicitSubmitAuthorization,
+  transitionApplicationState,
+} from './application-state.mjs';
 
 export const CDP_HOST = '127.0.0.1';
 export const DEFAULT_CDP_PORT = 9222;
@@ -30,6 +39,44 @@ export const DEFAULT_MAX_CHARS = 12000;
 export const DEFAULT_LOGIN_URL = 'https://www.linkedin.com/login';
 export const MIN_CDP_NODE_MAJOR = 22;
 export const CDP_SUBCOMMANDS = Object.freeze(['status', 'login', 'close', 'open', 'snapshot', 'eval', 'click', 'fill', 'fill-many', 'wait', 'upload', 'approve-submit', 'migrate-profile', 'help']);
+
+export const CDP_ERROR_CODES = Object.freeze([
+  'target_not_found',
+  'target_closed',
+  'cdp_connection_failed',
+  'cdp_timeout',
+  'navigation_failed',
+  'session_reconnect_failed',
+]);
+
+export const UPLOAD_STATES = Object.freeze([
+  'upload_pending',
+  'upload_verified',
+  'upload_failed',
+  'upload_rejected',
+  'upload_unconfirmed',
+]);
+
+export function makeCdpError(code, message, extra = {}) {
+  const safeCode = CDP_ERROR_CODES.includes(code) ? code : 'cdp_connection_failed';
+  const err = new Error(message);
+  err.cdpErrorCode = safeCode;
+  Object.assign(err, extra);
+  return err;
+}
+
+export function classifyCdpError(err, fallbackCode = 'cdp_connection_failed') {
+  if (err && typeof err.cdpErrorCode === 'string' && CDP_ERROR_CODES.includes(err.cdpErrorCode)) {
+    return err.cdpErrorCode;
+  }
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (/no cdp page target found|target_not_found|target not found|no matching target/.test(msg)) return 'target_not_found';
+  if (/target closed|target_closed|no target with given id|session closed|detached/.test(msg)) return 'target_closed';
+  if (/timed out|timeout/.test(msg)) return 'cdp_timeout';
+  if (/navigation.*failed|err_name_not_resolved|err_connection_refused|err_aborted/.test(msg)) return 'navigation_failed';
+  if (/reconnect/.test(msg)) return 'session_reconnect_failed';
+  return fallbackCode;
+}
 
 const CLOUD_METADATA_HOSTS = new Set([
   '169.254.169.254',
@@ -285,6 +332,9 @@ export function validateLocalUploadPath(rawPath, {
   source = root,
   home = os.homedir(),
   cwd = process.cwd(),
+  requirePdf = false,
+  expectedSha256 = null,
+  maxBytes = 5 * 1024 * 1024,
 } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     throw new Error('Upload file path must be a non-empty local file path.');
@@ -304,11 +354,363 @@ export function validateLocalUploadPath(rawPath, {
   if (!checked.exists || !checked.stat) {
     throw new Error(`Upload file not found: ${checked.resolved}`);
   }
+  const ext = path.extname(checked.resolved).toLowerCase();
+  if (requirePdf && ext !== '.pdf') {
+    throw new Error(`upload_rejected: Resume upload requires a .pdf file (got "${path.basename(checked.resolved)}").`);
+  }
+  if (checked.stat.size <= 0) {
+    throw new Error(`upload_rejected: Upload file is empty (0 bytes): ${checked.resolved}`);
+  }
+  if (checked.stat.size > maxBytes) {
+    throw new Error(`upload_rejected: Upload file (${checked.stat.size} bytes) exceeds maximum allowed limit (${maxBytes} bytes).`);
+  }
+  const buf = fs.readFileSync(checked.resolved);
+  if (ext === '.pdf') {
+    if (buf.subarray(0, 5).toString('utf8') !== '%PDF-') {
+      throw new Error(`upload_rejected: File "${path.basename(checked.resolved)}" does not have a valid %PDF- signature.`);
+    }
+    if (requirePdf) {
+      const tail = buf.subarray(Math.max(0, buf.length - 2048)).toString('latin1');
+      if (!/%%EOF\b/.test(tail)) {
+        throw new Error(`upload_rejected: PDF "${path.basename(checked.resolved)}" is missing a %%EOF trailer.`);
+      }
+    }
+  }
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  if (expectedSha256 && sha256.toLowerCase() !== String(expectedSha256).trim().toLowerCase()) {
+    throw new Error(`upload_rejected: PDF SHA-256 mismatch for "${path.basename(checked.resolved)}" (expected ${String(expectedSha256).slice(0, 12)}..., got ${sha256.slice(0, 12)}...).`);
+  }
   return {
     resolved: checked.resolved,
     basename: path.basename(checked.resolved),
     size: checked.stat.size,
+    ext,
+    sha256,
   };
+}
+
+export function isFileAcceptedByAcceptAttr(acceptAttr, filename) {
+  const raw = String(acceptAttr || '').trim();
+  if (!raw) return true;
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  const tokens = raw.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
+  if (tokens.length === 0) return true;
+  for (const token of tokens) {
+    if (token === '*/*') return true;
+    if (ext && token === ext) return true;
+    if (ext === '.pdf' && (token === 'application/pdf' || token === 'application/*' || token === 'pdf')) return true;
+    if ((ext === '.docx' || ext === '.doc') && (token === 'application/msword' || token === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || token === 'application/*')) return true;
+  }
+  return false;
+}
+
+export function evaluateUploadVerificationState(probe, {
+  expectedName = '',
+  expectedSize = null,
+} = {}) {
+  if (!isObj(probe)) {
+    return {
+      upload_state: 'upload_unconfirmed',
+      verified: false,
+      attached_files: [],
+      read_back_size: null,
+      dom_confirmed: false,
+      reason: 'Upload verification probe did not return a DOM result.',
+    };
+  }
+  if (probe.upload_rejected === true || (typeof probe.rejection_reason === 'string' && probe.rejection_reason.trim())) {
+    const reason = String(probe.rejection_reason || 'ATS rejected the uploaded file.');
+    const isNetworkOrServerFailure = /\b(?:upload failed|failed to upload|server error|network error|timeout)\b/i.test(reason);
+    return {
+      upload_state: isNetworkOrServerFailure ? 'upload_failed' : 'upload_rejected',
+      verified: false,
+      attached_files: Array.isArray(probe.names) ? probe.names : [],
+      read_back_size: null,
+      dom_confirmed: false,
+      reason,
+    };
+  }
+  if (probe.upload_failed === true || (typeof probe.failure_reason === 'string' && probe.failure_reason.trim())) {
+    return {
+      upload_state: 'upload_failed',
+      verified: false,
+      attached_files: Array.isArray(probe.names) ? probe.names : [],
+      read_back_size: null,
+      dom_confirmed: false,
+      reason: String(probe.failure_reason || 'ATS reported an upload failure.'),
+    };
+  }
+  if (probe.upload_pending === true) {
+    return {
+      upload_state: 'upload_pending',
+      verified: false,
+      attached_files: Array.isArray(probe.names) ? probe.names : [],
+      read_back_size: null,
+      dom_confirmed: false,
+      reason: String(probe.pending_reason || 'ATS is still processing the uploaded file.'),
+    };
+  }
+
+  const expectedBase = String(expectedName || '').trim().toLowerCase();
+  const files = Array.isArray(probe.files) ? probe.files : null;
+  let matchedFile = null;
+  let sizeMismatch = false;
+  if (files) {
+    for (const f of files) {
+      const fName = String(f?.name || '').trim();
+      const fBase = fName.toLowerCase();
+      if (!fName) continue;
+      if (!expectedBase || fBase === expectedBase) {
+        if (typeof expectedSize === 'number' && expectedSize > 0 && typeof f?.size === 'number') {
+          if (f.size === expectedSize) {
+            matchedFile = { name: fName, size: f.size };
+            break;
+          }
+          sizeMismatch = true;
+        } else {
+          matchedFile = { name: fName, size: typeof f?.size === 'number' ? f.size : null };
+          break;
+        }
+      }
+    }
+  } else if (Array.isArray(probe.names)) {
+    const foundName = probe.names.find(n => String(n || '').trim().toLowerCase() === expectedBase || (!expectedBase && String(n || '').trim()));
+    if (foundName) matchedFile = { name: String(foundName), size: null };
+  }
+
+  if (sizeMismatch && !matchedFile && !probe.dom_confirmed) {
+    return {
+      upload_state: 'upload_failed',
+      verified: false,
+      attached_files: files ? files.map(f => String(f?.name || '')).filter(Boolean) : [],
+      read_back_size: typeof files?.[0]?.size === 'number' ? files[0].size : null,
+      dom_confirmed: Boolean(probe.dom_confirmed),
+      reason: `Attached file size mismatch in DOM for "${expectedName}" (expected ${expectedSize} bytes).`,
+    };
+  }
+
+  const domConfirmed = probe.dom_confirmed === true;
+  if (matchedFile || domConfirmed) {
+    const verificationScope = domConfirmed
+      ? 'visible_attachment_confirmed'
+      : 'browser_input_selected_pending_submit';
+    return {
+      upload_state: 'upload_verified',
+      verified: true,
+      input_file_selected: Boolean(matchedFile),
+      visible_attachment_confirmed: domConfirmed,
+      server_receipt_verified: false,
+      verification_scope: verificationScope,
+      attached_files: matchedFile ? [matchedFile.name] : (Array.isArray(probe.names) && probe.names.length > 0 ? probe.names : [expectedName].filter(Boolean)),
+      read_back_size: matchedFile?.size ?? (typeof expectedSize === 'number' ? expectedSize : null),
+      dom_confirmed: domConfirmed,
+      confirmation_text: typeof probe.confirmation_text === 'string' ? probe.confirmation_text : '',
+      reason: '',
+    };
+  }
+
+  return {
+    upload_state: 'upload_unconfirmed',
+    verified: false,
+    input_file_selected: false,
+    visible_attachment_confirmed: false,
+    server_receipt_verified: false,
+    verification_scope: 'unconfirmed',
+    attached_files: [],
+    read_back_size: null,
+    dom_confirmed: false,
+    reason: `Uploaded file "${expectedName}" was not confirmed in the file input or visible DOM.`,
+  };
+}
+
+function buildPreUploadCheckExpression(selector) {
+  return `(() => {
+    const sel = ${JSON.stringify(String(selector || ''))};
+    const findDeep = (rootNode) => {
+      try {
+        const direct = rootNode.querySelector(sel);
+        if (direct) return direct;
+      } catch { return null; }
+      for (const el of Array.from(rootNode.querySelectorAll('*'))) {
+        if (el.shadowRoot) {
+          const nested = findDeep(el.shadowRoot);
+          if (nested) return nested;
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) {
+              const inFrame = findDeep(el.contentDocument);
+              if (inFrame) return inFrame;
+            }
+          } catch {}
+        }
+      }
+      return null;
+    };
+    const el = sel ? findDeep(document) : null;
+    if (!el) return { found: false };
+    return {
+      found: true,
+      tag: String(el.tagName || '').toLowerCase(),
+      type: String(el.type || '').toLowerCase(),
+      accept: String(el.getAttribute('accept') || el.accept || ''),
+      disabled: Boolean(el.disabled),
+    };
+  })()`;
+}
+
+function buildVerifyUploadDomExpression({ selector = null, triggerSelector = null, expectedName = '', dispatchEvents = true } = {}) {
+  return `(() => {
+    const sel = ${JSON.stringify(selector ? String(selector) : '')};
+    const trig = ${JSON.stringify(triggerSelector ? String(triggerSelector) : '')};
+    const expectedName = ${JSON.stringify(String(expectedName || ''))};
+    const expectedLower = expectedName.toLowerCase();
+    const collectAll = (rootNode, out = []) => {
+      if (!rootNode) return out;
+      for (const el of Array.from(rootNode.querySelectorAll('*'))) {
+        out.push(el);
+        if (el.shadowRoot) collectAll(el.shadowRoot, out);
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) collectAll(el.contentDocument, out);
+          } catch {}
+        }
+      }
+      return out;
+    };
+    const findDeep = (rootNode, query) => {
+      if (!query) return null;
+      try {
+        const direct = rootNode.querySelector(query);
+        if (direct) return direct;
+      } catch { return null; }
+      for (const el of Array.from(rootNode.querySelectorAll('*'))) {
+        if (el.shadowRoot) {
+          const nested = findDeep(el.shadowRoot, query);
+          if (nested) return nested;
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) {
+              const inFrame = findDeep(el.contentDocument, query);
+              if (inFrame) return inFrame;
+            }
+          } catch {}
+        }
+      }
+      return null;
+    };
+    const allEls = collectAll(document);
+    let el = sel ? findDeep(document, sel) : null;
+    const trigEl = trig ? findDeep(document, trig) : null;
+    if (el && el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file' && ${dispatchEvents ? 'true' : 'false'}) {
+      try {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch {}
+    }
+    const preAnchor = el || trigEl;
+    const container = preAnchor
+      ? (preAnchor.closest('[data-upload], .upload, .resume-upload, .field, .form-group, fieldset') || preAnchor.parentElement || preAnchor.closest('form') || document.body)
+      : document.body;
+    const scopedInputs = container
+      ? Array.from(container.querySelectorAll('input[type="file"]'))
+      : [];
+    const fileInputs = scopedInputs.length > 0
+      ? scopedInputs
+      : allEls.filter(n => n.tagName === 'INPUT' && String(n.type || '').toLowerCase() === 'file');
+    let attached = el && el.files ? Array.from(el.files) : [];
+    if (attached.length === 0) {
+      for (const fi of fileInputs) {
+        const list = Array.from(fi.files || []);
+        if (list.length > 0) {
+          if (!el) el = fi;
+          attached = list;
+          break;
+        }
+      }
+    }
+    const files = attached.map(f => ({ name: String(f.name || ''), size: Number(f.size || 0) }));
+    const names = files.map(f => f.name).filter(Boolean);
+    const isVisible = (node) => {
+      if (!node || !node.getBoundingClientRect) return false;
+      const st = window.getComputedStyle ? window.getComputedStyle(node) : null;
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;
+      const r = node.getBoundingClientRect();
+      return r.width > 0 || r.height > 0 || String(node.innerText || '').trim().length > 0;
+    };
+
+    const rejectionPatterns = /\\b(?:invalid file|unsupported (?:file|format|type)|file too large|exceeds (?:max|maximum)|rejected|not allowed|cannot upload|upload failed|failed to upload|wrong file type|must be pdf|only pdf)\\b/i;
+    const errorNodes = [
+      ...Array.from((container || document).querySelectorAll('[role="alert"], .error, .alert-danger, .upload-error, .invalid-feedback, [data-error], [aria-invalid="true"]')),
+    ].filter(isVisible);
+    let rejectionReason = '';
+    for (const errNode of errorNodes) {
+      const txt = String(errNode.innerText || errNode.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt && txt.length <= 400 && (rejectionPatterns.test(txt) || /file|resume|cv|pdf|upload|mb|size/i.test(txt))) {
+        rejectionReason = txt;
+        break;
+      }
+    }
+    if (!rejectionReason && container) {
+      const cText = String(container.innerText || container.textContent || '').replace(/\\s+/g, ' ').trim();
+      const m = cText.match(rejectionPatterns);
+      if (m) rejectionReason = cText.slice(0, 300);
+    }
+
+    const pendingNodes = [
+      ...Array.from((container || document).querySelectorAll('[aria-busy="true"], [role="progressbar"], .uploading, .upload-pending, .spinner')),
+    ].filter(isVisible);
+    let uploadPending = pendingNodes.length > 0;
+    let pendingReason = uploadPending ? String(pendingNodes[0]?.innerText || pendingNodes[0]?.getAttribute?.('aria-label') || 'Uploading').trim() : '';
+    if (!uploadPending && container) {
+      const statusEls = Array.from(container.querySelectorAll('[role="status"], .upload-status, [data-upload-state]')).filter(isVisible);
+      for (const sEl of statusEls) {
+        const stTxt = String(sEl.innerText || sEl.getAttribute('data-upload-state') || '').replace(/\\s+/g, ' ').trim();
+        if (/\\b(?:uploading|processing|scanning|pending)\\b/i.test(stTxt) && !/\\b(?:uploaded|complete|attached|ready)\\b/i.test(stTxt)) {
+          uploadPending = true;
+          pendingReason = stTxt.slice(0, 200);
+          break;
+        }
+      }
+    }
+
+    let domConfirmed = false;
+    let confirmationText = '';
+    if (expectedLower) {
+      const searchScope = container || document.body;
+      const scopeText = String(searchScope?.innerText || '').replace(/\\s+/g, ' ').trim();
+      if (scopeText.toLowerCase().includes(expectedLower) && !rejectionReason) {
+        domConfirmed = true;
+        confirmationText = scopeText.slice(0, 240);
+      } else {
+        const docText = String(document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (docText.toLowerCase().includes(expectedLower) && !rejectionReason) {
+          domConfirmed = true;
+          confirmationText = expectedName;
+        }
+      }
+    }
+    if (!domConfirmed && container && !rejectionReason && !uploadPending) {
+      const doneNode = container.querySelector('[data-upload-state="verified"], [data-upload-state="uploaded"], .upload-success, .uploaded-file');
+      if (doneNode && isVisible(doneNode)) {
+        domConfirmed = true;
+        confirmationText = String(doneNode.innerText || doneNode.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 240);
+      }
+    }
+
+    return {
+      found: Boolean(el || files.length > 0 || domConfirmed),
+      names,
+      files,
+      dom_confirmed: domConfirmed,
+      confirmation_text: confirmationText,
+      upload_pending: uploadPending,
+      pending_reason: pendingReason,
+      upload_rejected: Boolean(rejectionReason),
+      rejection_reason: rejectionReason,
+    };
+  })()`;
 }
 
 export function resolveChromeProfileDir(root, { home = os.homedir() } = {}) {
@@ -379,6 +781,7 @@ export function parseCdpMessage(raw) {
 export function selectCdpTarget(targets, {
   targetId = null,
   urlMatch = null,
+  strictUrlMatch = false,
   excludeTargetIds = [],
   port = DEFAULT_CDP_PORT,
 } = {}) {
@@ -408,6 +811,7 @@ export function selectCdpTarget(targets, {
     const needle = String(urlMatch).trim().toLowerCase();
     const matched = pages.find(t => String(t.url || '').toLowerCase().includes(needle));
     if (matched) return matched;
+    if (strictUrlMatch) return null;
   }
 
   const isInternalUrl = (u) => /^(?:devtools|chrome-extension|chrome|edge|brave):\/\//i.test(String(u || ''));
@@ -702,6 +1106,60 @@ function writeRecordedCdpPort(profileDir, port) {
   } catch { /* non-fatal */ }
 }
 
+export function readRecordedCdpSession(profileDir) {
+  const file = path.join(profileDir, '.veycraft-cdp-session.json');
+  try {
+    if (!fs.existsSync(file)) return null;
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!isObj(parsed) || typeof parsed.targetId !== 'string' || !parsed.targetId.trim()) return null;
+    return {
+      targetId: parsed.targetId.trim(),
+      port: Number.isInteger(Number(parsed.port)) ? Number(parsed.port) : null,
+      origin: typeof parsed.origin === 'string' && /^https?:\/\/[^/?#@]+$/i.test(parsed.origin) ? parsed.origin : null,
+      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeRecordedCdpSession(profileDir, { targetId, port, url = null } = {}) {
+  if (!profileDir || !targetId) return;
+  try {
+    let origin = null;
+    if (url && /^https?:\/\//i.test(String(url))) {
+      try {
+        const u = new URL(String(url));
+        // Store origin only (protocol + host[:port]); never persist credentials, path, query, or fragment.
+        if (u.origin && u.origin !== 'null') {
+          origin = u.origin;
+        }
+      } catch { origin = null; }
+    }
+    const file = path.join(profileDir, '.veycraft-cdp-session.json');
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    refuseSymlink(file, profileDir);
+    writeAtomic(
+      file,
+      JSON.stringify({
+        targetId: String(targetId).trim(),
+        port: Number.isInteger(Number(port)) ? Number(port) : null,
+        origin,
+        updated_at: new Date().toISOString(),
+      }, null, 2) + '\n',
+      { mode: 0o600, boundary: profileDir },
+    );
+    // On POSIX, 0o600 restricts the session file to the owner only.
+    // On Windows NTFS, chmodSync() is a no-op for ACLs; the file inherits the
+    // workspace/.chrome-profile directory ACL (all Authenticated Users have
+    // modify rights). Protection on Windows relies on the OS user-session
+    // boundary, not on file permissions. No POSIX guarantees are claimed here.
+    try { fs.chmodSync(file, 0o600); } catch { /* non-fatal; no-op on Windows */ }
+  } catch { /* non-fatal */ }
+}
+
 export function isLocalPortAvailable(port) {
   const validPort = validateCdpPort(port);
   return new Promise((resolve) => {
@@ -857,10 +1315,12 @@ export async function closeCdpBrowser({
   }
 
   if (profileDir) {
-    try {
-      const marker = path.join(profileDir, '.veycraft-cdp-port');
-      if (fs.existsSync(marker)) fs.unlinkSync(marker);
-    } catch { /* non-fatal */ }
+    for (const markerName of ['.veycraft-cdp-port', '.veycraft-cdp-session.json']) {
+      try {
+        const marker = path.join(profileDir, markerName);
+        if (fs.existsSync(marker)) fs.unlinkSync(marker);
+      } catch { /* non-fatal */ }
+    }
   }
 
   return {
@@ -1100,7 +1560,7 @@ export class CdpClient {
 
   async connect() {
     if (typeof this.WebSocketImpl !== 'function') {
-      throw new Error(`Built-in WebSocket is required (Node.js >= ${MIN_CDP_NODE_MAJOR}).`);
+      throw makeCdpError('cdp_connection_failed', `Built-in WebSocket is required (Node.js >= ${MIN_CDP_NODE_MAJOR}).`);
     }
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -1111,7 +1571,7 @@ export class CdpClient {
         if (settled) return;
         settled = true;
         try { ws.close(); } catch { /* ignore */ }
-        reject(new Error(`Timed out connecting to CDP WebSocket ${this.wsUrl} after ${this.connectTimeoutMs}ms.`));
+        reject(makeCdpError('cdp_timeout', `Timed out connecting to CDP WebSocket ${this.wsUrl} after ${this.connectTimeoutMs}ms.`));
       }, this.connectTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
 
@@ -1127,10 +1587,10 @@ export class CdpClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(new Error(`CDP WebSocket error (${this.wsUrl}): ${msg}`));
+          reject(makeCdpError('cdp_connection_failed', `CDP WebSocket error (${this.wsUrl}): ${msg}`));
           return;
         }
-        this._rejectAllPending(new Error(`CDP WebSocket error: ${msg}`));
+        this._rejectAllPending(makeCdpError('cdp_connection_failed', `CDP WebSocket error: ${msg}`));
       };
 
       const onClose = () => {
@@ -1138,10 +1598,10 @@ export class CdpClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(new Error(`CDP WebSocket closed before opening (${this.wsUrl}).`));
+          reject(makeCdpError('target_closed', `CDP WebSocket closed before opening (${this.wsUrl}).`));
           return;
         }
-        this._rejectAllPending(new Error('CDP WebSocket connection closed.'));
+        this._rejectAllPending(makeCdpError('target_closed', 'CDP WebSocket connection closed.'));
       };
 
       const onMessage = (ev) => {
@@ -1203,7 +1663,7 @@ export class CdpClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         off();
-        reject(new Error(`Timed out waiting for CDP event "${method}" after ${timeoutMs}ms.`));
+        reject(makeCdpError('cdp_timeout', `Timed out waiting for CDP event "${method}" after ${timeoutMs}ms.`));
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
       const off = this.on(method, (params) => {
@@ -1217,14 +1677,14 @@ export class CdpClient {
 
   send(method, params = {}, { timeoutMs = this.defaultTimeoutMs } = {}) {
     if (!this.ws || this.closed) {
-      return Promise.reject(new Error('CDP WebSocket is not connected.'));
+      return Promise.reject(makeCdpError('target_closed', 'CDP WebSocket is not connected.'));
     }
     const id = this.nextId++;
     const payload = buildCdpRequest(id, method, params);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`CDP call "${method}" (id=${id}) timed out after ${timeoutMs}ms.`));
+        reject(makeCdpError('cdp_timeout', `CDP call "${method}" (id=${id}) timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
       this.pending.set(id, { resolve, reject, timer });
@@ -1414,9 +1874,19 @@ function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
     const hasCaptchaNode = Boolean(document.querySelector('[class*="captcha" i], [id*="captcha" i], iframe[src*="turnstile" i], iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], #challenge-form'));
     const hasPw = Boolean(document.querySelector('input[type="password"]'));
     const hasLoginTitle = /\\b(sign in|log in|login|تسجيل الدخول)\\b/i.test((document.title || '') + ' ' + lowerSample.slice(0, 600));
-    const authChallenge = (hasCaptchaNode || /\\b(verify you are human|just a moment|attention required|recaptcha|hcaptcha)\\b/i.test(lowerSample))
+    const hasMfaSignal = Boolean(
+      document.querySelector('input[autocomplete="one-time-code"], [name*="otp" i], [id*="otp" i], [name*="2fa" i], [id*="2fa" i], [name*="mfa" i]') ||
+      /\\b(two-factor|two factor|2fa|mfa|verification code|one-time passcode|authenticator app|enter the code)\\b/i.test(lowerSample),
+    );
+    const isCaptchaChallenge = hasCaptchaNode || /\\b(verify you are human|just a moment|attention required|recaptcha|hcaptcha)\\b/i.test(lowerSample);
+    const isLoginWall = !isCaptchaChallenge && !hasMfaSignal && hasPw && hasLoginTitle;
+    const authChallenge = isCaptchaChallenge
       ? 'captcha'
-      : (hasPw && hasLoginTitle ? 'login' : null);
+      : (hasMfaSignal ? 'mfa' : (isLoginWall ? 'login' : null));
+    const blockers = [];
+    if (isCaptchaChallenge) blockers.push('captcha_detected');
+    if (hasMfaSignal) blockers.push('mfa_required');
+    if (isLoginWall) blockers.push('login_wall');
 
     const frames = [];
     for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
@@ -1519,6 +1989,7 @@ function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
       if (type === 'file') {
         item.accept = stripInvisible(el.getAttribute('accept') || '').slice(0, 120) || null;
         item.files = Array.from(el.files || []).slice(0, 5).map(f => stripInvisible(f?.name || '').slice(0, 140)).filter(Boolean);
+        item.file_sizes = Array.from(el.files || []).slice(0, 5).map(f => Number(f?.size || 0));
       }
       if (tag === 'select') {
         item.options = Array.from(el.options || []).slice(0, 15).map(o => ({
@@ -1554,6 +2025,9 @@ function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
       });
     }
 
+    if (frames.some(f => !f.same_origin)) {
+      blockers.push('cross_origin_iframe');
+    }
     return {
       ok: true,
       untrusted_external_data: true,
@@ -1562,6 +2036,7 @@ function buildSnapshotExpression(maxChars, { fieldsOnly = false } = {}) {
       title: stripInvisible(document.title || ''),
       ready_state: String(document.readyState || ''),
       auth_or_challenge_detected: authChallenge,
+      blockers,
       total_chars: fullText.length,
       truncated: !FIELDS_ONLY && fullText.length > MAX_CHARS,
       text,
@@ -1754,6 +2229,7 @@ function buildFillExpression(selector, value) {
       if (!matched) {
         return {
           ok: false,
+          blocked_by: 'unsupported_control',
           error: 'No matching <option> found for value "' + value + '" in select ' + selector,
           available_options: options.slice(0, 15).map(o => ({ value: o.value, text: String(o.text || '').trim() })),
         };
@@ -1804,7 +2280,9 @@ const SHARED_FORM_STATE_COLLECTOR_JS = `
       const formParts = [];
       const uploadedFiles = [];
       const reviewAnswers = [];
+      const missingRequiredFields = [];
       const seen = new Set();
+      const seenMissingRadioGroups = new Set();
       const SENSITIVE_NAME_RE = /passw|secret|token|cookie|ssn|social[_-]?sec|credit[_-]?card|cvv|cvc|routing|iban|passport/i;
       const getLabelFor = (node) => {
         try {
@@ -1886,6 +2364,36 @@ const SHARED_FORM_STATE_COLLECTOR_JS = `
         }
         formParts.push(key + '=' + kind + ':' + fpVal);
         const isRequired = Boolean(inp.required || inp.getAttribute?.('aria-required') === 'true');
+        if (isRequired && !isSensitive && !inp.disabled) {
+          let isEmptyRequired = false;
+          if (rawType === 'file') {
+            isEmptyRequired = !previewVal || previewVal === '(no file attached)';
+          } else if (rawType === 'checkbox') {
+            isEmptyRequired = !Boolean(inp.checked);
+          } else if (rawType === 'radio') {
+            const gKey = String(inp.name || key || label);
+            if (!seenMissingRadioGroups.has(gKey)) {
+              let anyChecked = Boolean(inp.checked);
+              if (!anyChecked && inp.name) {
+                try {
+                  const escName = String(inp.name).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+                  anyChecked = Boolean(scope.querySelector?.('input[type="radio"][name="' + escName + '"]:checked'));
+                } catch {}
+              }
+              if (!anyChecked) {
+                seenMissingRadioGroups.add(gKey);
+                isEmptyRequired = true;
+              }
+            }
+          } else if (role === 'checkbox' || role === 'radio' || role === 'switch') {
+            isEmptyRequired = fpVal !== 'true';
+          } else {
+            isEmptyRequired = !String(fpVal || '').trim();
+          }
+          if (isEmptyRequired) {
+            missingRequiredFields.push({ key: key || label, label, kind });
+          }
+        }
         if (previewVal && (previewVal !== 'Unchecked' || isRequired)) {
           reviewAnswers.push({ label, kind, value: previewVal, required: isRequired });
         }
@@ -1895,6 +2403,7 @@ const SHARED_FORM_STATE_COLLECTOR_JS = `
         controls_count: formParts.length,
         uploaded_files: uploadedFiles,
         review_answers: reviewAnswers.slice(0, 25),
+        missing_required_fields: missingRequiredFields.slice(0, 25),
       };
     };
 `;
@@ -1991,7 +2500,7 @@ function buildInspectTargetForClickExpression(selector) {
         pointsToFileInput = true;
       }
     }
-    let collected = { fingerprint: '', controls_count: 0, uploaded_files: [], review_answers: [] };
+    let collected = { fingerprint: '', controls_count: 0, uploaded_files: [], review_answers: [], missing_required_fields: [] };
     try {
       collected = collectFormState(formEl || document);
     } catch {}
@@ -2020,6 +2529,7 @@ function buildInspectTargetForClickExpression(selector) {
       form_controls_count: collected.controls_count,
       uploaded_files: collected.uploaded_files,
       review_answers: collected.review_answers,
+      missing_required_fields: collected.missing_required_fields || [],
       resolved_via_label: resolvedViaLabel,
       has_coords: hasCoords,
       x: hasCoords ? Math.round(offsetX + rect.left + rect.width / 2) : null,
@@ -2551,6 +3061,21 @@ export function computeFormStateSha256(fingerprint = '') {
   return crypto.createHash('sha256').update(clean, 'utf8').digest('hex');
 }
 
+export function computeSnapshotFormFingerprints(snapshot = {}) {
+  const fields = Array.isArray(snapshot.fields) ? snapshot.fields : [];
+  const structurePayload = fields.map(f => `${f.selector || ''}|${f.tag || ''}|${f.type || ''}|${f.label || ''}|${Boolean(f.required)}`).join('\n');
+  const valuesPayload = fields.map(f => {
+    const val = f.type === 'file'
+      ? (Array.isArray(f.files) ? f.files.join(',') : String(f.value || ''))
+      : (f.type === 'checkbox' || f.type === 'radio' ? String(Boolean(f.checked)) : String(f.value || ''));
+    return `${f.selector || ''}=${val}`;
+  }).join('\n');
+  return {
+    form_structure_sha256: computeFormStateSha256(`${normalizeApprovalUrl(snapshot.url || '')}\n${structurePayload}`),
+    form_state_sha256: computeFormStateSha256(`${normalizeApprovalUrl(snapshot.url || '')}\n${structurePayload}\n---\n${valuesPayload}`),
+  };
+}
+
 function getSubmitApprovalsPath(root) {
   return path.join(path.resolve(root), 'logs', 'approvals', 'submit-approvals.json');
 }
@@ -2586,12 +3111,33 @@ function normalizeTargetLabel(str) {
 }
 
 const FORM_STATE_SHA256_RE = /^[0-9a-f]{64}$/i;
+const ALLOWED_APPROVAL_CONFIRM_SOURCES = new Set(['interactive_tty', 'explicit_user_response']);
+
+function resolvePdfFileSha256IfPresent(root, cvPath, { home = os.homedir() } = {}) {
+  if (!root || !cvPath) return null;
+  try {
+    const resolvedRoot = path.resolve(root);
+    const abs = path.isAbsolute(cvPath) ? path.resolve(cvPath) : path.resolve(resolvedRoot, cvPath);
+    if (!isWithinDir(abs, resolvedRoot) || !fs.existsSync(abs)) return null;
+    refuseSymlink(abs, resolvedRoot, home);
+    const st = fs.lstatSync(abs);
+    if (!st.isFile() || st.size <= 0) return null;
+    return crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+  } catch {
+    return null;
+  }
+}
 
 export function createSubmitApprovalGrant(root, {
   jobId,
   company,
   jobTitle = null,
   cvFile = null,
+  pdfPath = null,
+  pdfSha256 = null,
+  payloadSha256 = null,
+  answers = null,
+  applicationOrigin = null,
   uploadedFiles = [],
   answersCount = 0,
   url,
@@ -2601,10 +3147,18 @@ export function createSubmitApprovalGrant(root, {
   formStateSha256 = null,
   ttlSeconds = 600,
   confirmedVia = 'interactive_tty',
+  explicitAuthorizationStatement = null,
+  requireReadyState = false,
 } = {}, { home = os.homedir(), nowMs = Date.now() } = {}) {
   if (!root) throw new Error('Workspace root is required to record submission approval.');
-  if (confirmedVia !== 'interactive_tty') {
-    throw new Error('Submission approvals may only be issued via interactive human confirmation (interactive_tty).');
+  if (!ALLOWED_APPROVAL_CONFIRM_SOURCES.has(confirmedVia)) {
+    throw new Error('Submission approvals may only be issued via interactive human confirmation (interactive_tty) or explicit human submission authorization.');
+  }
+  if (confirmedVia === 'explicit_user_response') {
+    const authCheck = parseExplicitSubmitAuthorization(explicitAuthorizationStatement, { jobId, company });
+    if (!authCheck.authorized) {
+      throw new Error(`explicit_authorization_required: ${authCheck.reason}`);
+    }
   }
   const cleanJobId = String(jobId || '').trim();
   const cleanCompany = String(company || '').trim();
@@ -2612,15 +3166,54 @@ export function createSubmitApprovalGrant(root, {
   const cleanCvFile = cvFile ? String(cvFile).trim() : null;
   const cleanUrl = String(url || '').trim();
   const normUrl = normalizeApprovalUrl(cleanUrl);
+  const resolvedOrigin = applicationOrigin
+    ? String(applicationOrigin).trim().toLowerCase()
+    : extractApplicationOrigin(normUrl || cleanUrl);
   const cleanSel = String(selector || '').trim();
   const cleanFormHash = String(formStateSha256 || '').trim().toLowerCase();
   if (!cleanJobId) throw new Error('Approval requires non-empty job_id.');
   if (!cleanCompany) throw new Error('Approval requires non-empty company.');
   if (!normUrl) throw new Error('Approval requires a valid job URL.');
+  if (!resolvedOrigin) throw new Error('Approval requires a valid HTTP(S) application origin.');
   if (!cleanSel) throw new Error('Approval requires a non-empty target CSS selector.');
   // SEC-P0-03: form_state_sha256 is STRICTLY MANDATORY. Fail closed if a reliable fingerprint cannot be generated.
   if (!FORM_STATE_SHA256_RE.test(cleanFormHash)) {
     throw new Error('Approval requires a verified 64-character form_state_sha256 fingerprint bound to the live form state. If the current DOM cannot be fingerprinted reliably, click Submit manually in Chrome.');
+  }
+
+  // Enforce unified state machine gate when requireReadyState is set OR an application-state record exists for jobId
+  const existingAppState = findApplicationStateByJobId(root, cleanJobId, { home });
+  if (requireReadyState || existingAppState) {
+    const curr = existingAppState?.state?.current_state || null;
+    if (curr !== 'ready_for_approval') {
+      throw new Error(`not_ready_for_approval: Cannot issue submission approval for "${cleanJobId}" while state is "${curr || 'none'}" (must be "ready_for_approval").`);
+    }
+  }
+
+  const resolvedPdfPath = normalizePdfBindingPath(pdfPath || cleanCvFile || existingAppState?.state?.pdf_path || null, root);
+  let resolvedPdfSha256 = pdfSha256 ? String(pdfSha256).trim().toLowerCase() : null;
+  if (resolvedPdfSha256 !== null && !FORM_STATE_SHA256_RE.test(resolvedPdfSha256)) {
+    throw new Error('Approval pdf_sha256 must be a valid 64-character SHA-256 hex digest.');
+  }
+  if (!resolvedPdfSha256 && resolvedPdfPath) {
+    resolvedPdfSha256 = resolvePdfFileSha256IfPresent(root, resolvedPdfPath, { home });
+  }
+
+  let resolvedPayloadSha256 = payloadSha256 ? String(payloadSha256).trim().toLowerCase() : null;
+  if (resolvedPayloadSha256 !== null && !FORM_STATE_SHA256_RE.test(resolvedPayloadSha256)) {
+    throw new Error('Approval payload_sha256 must be a valid 64-character SHA-256 hex digest.');
+  }
+  if (!resolvedPayloadSha256) {
+    resolvedPayloadSha256 = computeApplicationPayloadSha256({
+      jobId: cleanJobId,
+      company: cleanCompany,
+      url: cleanUrl,
+      origin: resolvedOrigin,
+      pdfPath: resolvedPdfPath,
+      pdfSha256: resolvedPdfSha256,
+      formStateSha256: cleanFormHash,
+      answers: Array.isArray(answers) ? answers : [],
+    }).payload_sha256;
   }
 
   const ttl = Math.max(60, Math.min(900, Math.floor(Number(ttlSeconds) || 600)));
@@ -2637,17 +3230,24 @@ export function createSubmitApprovalGrant(root, {
     company: cleanCompany,
     job_title: cleanJobTitle,
     cv_file: cleanCvFile,
+    pdf_path: resolvedPdfPath,
+    pdf_sha256: resolvedPdfSha256,
+    payload_sha256: resolvedPayloadSha256,
+    application_origin: resolvedOrigin,
     uploaded_files: Array.isArray(uploadedFiles) ? uploadedFiles.slice(0, 10) : [],
-    answers_count: Number.isInteger(answersCount) ? answersCount : 0,
+    answers_count: Number.isInteger(answersCount) ? answersCount : (Array.isArray(answers) ? answers.length : 0),
     job_url: cleanUrl,
     normalized_url: normUrl,
     attempt_id: cleanAttemptId,
     selector: cleanSel,
     target_text: targetText ? String(targetText).replace(/\s+/g, ' ').trim() : null,
     form_state_sha256: cleanFormHash,
-    confirmed_via: 'interactive_tty',
+    confirmed_via: confirmedVia,
     created_at: new Date(nowMs).toISOString(),
     expires_at: new Date(nowMs + ttl * 1000).toISOString(),
+    invalidated: false,
+    invalidated_at: null,
+    invalidated_reason: null,
     consumed: false,
     consumed_at: null,
     outcome: null,
@@ -2662,6 +3262,8 @@ export function createSubmitApprovalGrant(root, {
     grant,
   };
 }
+
+export { invalidateSubmitApprovalsForJob };
 
 // Read-only lookup of approval metadata (never consumes) so pre-submit gate can check company blacklist & job_id dedup.
 export function peekSubmitApprovalGrant(root, approvalToken, { home = os.homedir() } = {}) {
@@ -2683,6 +3285,11 @@ export function verifyAndConsumeSubmitApproval(root, {
   selector,
   targetText = '',
   formStateSha256 = null,
+  jobId = null,
+  company = null,
+  pdfPath = null,
+  pdfSha256 = null,
+  payloadSha256 = null,
 } = {}, { home = os.homedir(), nowMs = Date.now() } = {}) {
   if (!root) {
     return {
@@ -2722,11 +3329,18 @@ export function verifyAndConsumeSubmitApproval(root, {
   }
 
   const grant = store.grants[idx];
-  if (grant.confirmed_via !== 'interactive_tty') {
+  if (!ALLOWED_APPROVAL_CONFIRM_SOURCES.has(grant.confirmed_via)) {
     return {
       ok: false,
       blocked_by: 'invalid_approval_source',
-      error: 'Refusing final Submit click: approval was not confirmed interactively by a human.',
+      error: 'Refusing final Submit click: approval was not confirmed by an explicit human authorization.',
+    };
+  }
+  if (grant.invalidated === true) {
+    return {
+      ok: false,
+      blocked_by: 'approval_invalidated_payload_changed',
+      error: `Refusing final Submit click: approval "${grant.approval_id}" was invalidated (${grant.invalidated_reason || 'application payload changed'}). Re-verify and request fresh approval.`,
     };
   }
   if (grant.consumed === true) {
@@ -2757,6 +3371,63 @@ export function verifyAndConsumeSubmitApproval(root, {
       ok: false,
       blocked_by: 'approval_url_mismatch',
       error: `Refusing final Submit click: live page URL "${liveNormUrl || '(empty)'}" does not match approved job URL "${grant.normalized_url}".`,
+    };
+  }
+  const liveOrigin = extractApplicationOrigin(liveNormUrl);
+  if (grant.application_origin && (!liveOrigin || liveOrigin !== grant.application_origin)) {
+    return {
+      ok: false,
+      blocked_by: 'approval_origin_mismatch',
+      error: `Refusing final Submit click: live origin "${liveOrigin || '(empty)'}" does not match approved origin "${grant.application_origin}".`,
+    };
+  }
+  if (jobId && String(jobId).trim() !== String(grant.job_id || '').trim()) {
+    return {
+      ok: false,
+      blocked_by: 'approval_job_mismatch',
+      error: `Refusing final Submit click: approval belongs to job "${grant.job_id}", not "${jobId}".`,
+    };
+  }
+  if (company && String(company).trim().toLowerCase() !== String(grant.company || '').trim().toLowerCase()) {
+    return {
+      ok: false,
+      blocked_by: 'approval_company_mismatch',
+      error: `Refusing final Submit click: approval belongs to company "${grant.company}", not "${company}".`,
+    };
+  }
+  if (pdfPath && grant.pdf_path) {
+    const normInPdf = normalizePdfBindingPath(pdfPath, root);
+    if (normInPdf !== grant.pdf_path && path.basename(normInPdf || '') !== path.basename(grant.pdf_path)) {
+      return {
+        ok: false,
+        blocked_by: 'approval_pdf_path_mismatch',
+        error: `Refusing final Submit click: PDF path "${normInPdf}" does not match approved PDF "${grant.pdf_path}".`,
+      };
+    }
+  }
+  if (grant.pdf_sha256) {
+    const expectedPdfHash = String(grant.pdf_sha256).toLowerCase();
+    if (pdfSha256 && String(pdfSha256).trim().toLowerCase() !== expectedPdfHash) {
+      return {
+        ok: false,
+        blocked_by: 'approval_pdf_hash_mismatch',
+        error: 'Refusing final Submit click: resume PDF SHA-256 changed after approval was granted.',
+      };
+    }
+    const diskPdfHash = grant.pdf_path ? resolvePdfFileSha256IfPresent(root, grant.pdf_path, { home }) : null;
+    if (diskPdfHash && diskPdfHash !== expectedPdfHash) {
+      return {
+        ok: false,
+        blocked_by: 'approval_pdf_hash_mismatch',
+        error: 'Refusing final Submit click: resume PDF file on disk changed after approval was granted.',
+      };
+    }
+  }
+  if (payloadSha256 && grant.payload_sha256 && String(payloadSha256).trim().toLowerCase() !== String(grant.payload_sha256).toLowerCase()) {
+    return {
+      ok: false,
+      blocked_by: 'approval_payload_changed',
+      error: 'Refusing final Submit click: bound application payload SHA-256 changed after approval was granted.',
     };
   }
   const liveSel = String(selector || '').trim();
@@ -2837,9 +3508,15 @@ export function recordSubmitApprovalOutcome(root, approvalId, { outcome, doNotRe
 
 export function evaluateCdpSubmitGuard(root, {
   targetInfo,
+  liveSnapshot = null,
   selector,
   approvalToken = null,
   confirmSubmit = false,
+  jobId = null,
+  company = null,
+  pdfPath = null,
+  pdfSha256 = null,
+  payloadSha256 = null,
   home = os.homedir(),
   sourceRoot = null,
   nowMs = Date.now(),
@@ -2940,14 +3617,53 @@ export function evaluateCdpSubmitGuard(root, {
 
   // 2. Autopilot is OUT OF SCOPE and never permitted.
   //    A CLI flag alone (--confirm-submit) is NOT proof of human approval.
-  //    Require a valid, unused, unexpired, live-form-bound one-time human approval token.
-  const formStateSha256 = computeFormStateSha256(targetInfo?.form_state_fingerprint || '');
+  //    Require a valid, unused, unexpired, live-form-bound one-time human approval token,
+  //    AND require complete required fields on the live form before consuming approval.
+  if (!approvalToken) {
+    const tokenPrecheck = verifyAndConsumeSubmitApproval(resolvedRoot, {
+      approvalToken: null,
+      url,
+      selector,
+      targetText: targetInfo?.text || '',
+      formStateSha256: null,
+    }, { home, nowMs });
+    const flagNote = confirmSubmit
+      ? ' Passing --confirm-submit alone is rejected; explicit per-application human approval is required.'
+      : '';
+    return {
+      ok: false,
+      blocked_by: tokenPrecheck.blocked_by,
+      error: `${tokenPrecheck.error}${flagNote}`,
+      gate: gateSummary,
+    };
+  }
+  if (Array.isArray(targetInfo?.missing_required_fields) && targetInfo.missing_required_fields.length > 0) {
+    const names = targetInfo.missing_required_fields.map(f => f.label || f.key).filter(Boolean).join(', ');
+    return {
+      ok: false,
+      blocked_by: 'incomplete_required_fields',
+      error: `Refusing final Submit click: required field(s) remain incomplete (${names}).`,
+      gate: gateSummary,
+    };
+  }
+  const inspectFormHash = computeFormStateSha256(targetInfo?.form_state_fingerprint || '');
+  const snapshotFormHash = liveSnapshot
+    ? computeSnapshotFormFingerprints(liveSnapshot).form_state_sha256
+    : null;
+  const formStateSha256 = snapshotFormHash && (payloadSha256 || peekedGrant?.payload_sha256)
+    ? snapshotFormHash
+    : inspectFormHash;
   const tokenCheck = verifyAndConsumeSubmitApproval(resolvedRoot, {
     approvalToken,
     url,
     selector,
     targetText: targetInfo?.text || '',
     formStateSha256,
+    jobId,
+    company,
+    pdfPath,
+    pdfSha256,
+    payloadSha256,
   }, { home, nowMs });
 
   if (!tokenCheck.ok) {
@@ -3141,15 +3857,63 @@ export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_T
   return isObj(fallback) ? fallback : { ok: false, error: `Failed to click selector: ${selector}` };
 }
 
+function buildRadioGroupSelectExpression(selector, value) {
+  return `(() => {
+    const selector = ${JSON.stringify(String(selector))};
+    const wanted = ${JSON.stringify(String(value ?? ''))}.trim().toLowerCase();
+    const el = document.querySelector(selector);
+    if (!el) return { found: false };
+    const name = el.getAttribute('name');
+    const group = name
+      ? Array.from(document.querySelectorAll('input[type="radio"][name="' + String(name).replace(/"/g, '\\\\"') + '"]'))
+      : [el];
+    const labelText = (r) => {
+      if (r.id) {
+        const lbl = document.querySelector('label[for="' + String(r.id).replace(/"/g, '\\\\"') + '"]');
+        if (lbl) return (lbl.innerText || lbl.textContent || '').trim();
+      }
+      const p = r.closest('label');
+      return p ? (p.innerText || p.textContent || '').trim() : '';
+    };
+    const target = group.find(r => String(r.value || '').trim().toLowerCase() === wanted)
+      || group.find(r => labelText(r).toLowerCase() === wanted)
+      || group.find(r => labelText(r).toLowerCase().includes(wanted));
+    if (!target) {
+      return { found: true, matched: false, available: group.map(r => r.value || labelText(r)) };
+    }
+    if (!target.checked) target.click();
+    target.checked = true;
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    return {
+      found: true,
+      matched: true,
+      checked: Boolean(target.checked),
+      value: String(target.value || ''),
+      label: labelText(target),
+    };
+  })()`;
+}
+
 export async function fillCdpSelector(client, selector, value, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   platform = process.platform,
   combobox = false,
-  optionWaitMs = 450,
+  optionWaitMs = 900,
+  dynamicWaitMs = 1500,
   sleepImpl = sleep,
 } = {}) {
   const strValue = String(value ?? '');
-  const info = await evalInPage(client, buildInspectTargetForFillExpression(selector), { timeoutMs });
+  let info = await evalInPage(client, buildInspectTargetForFillExpression(selector), { timeoutMs });
+  // Bounded polling for delayed dynamic ATS controls that are temporarily absent
+  if ((!isObj(info) || !info.ok) && /Element not found/i.test(String(info?.error || '')) && !info?.cross_origin_frames && dynamicWaitMs > 0) {
+    const deadline = Date.now() + Math.min(dynamicWaitMs, timeoutMs);
+    while (Date.now() < deadline) {
+      await sleepImpl(150);
+      info = await evalInPage(client, buildInspectTargetForFillExpression(selector), { timeoutMs: Math.min(timeoutMs, 3000) });
+      if (isObj(info) && info.ok) break;
+    }
+  }
   if (isObj(info) && info.filled === true && info.ok === true) {
     return info;
   }
@@ -3168,11 +3932,37 @@ export async function fillCdpSelector(client, selector, value, {
     if (isObj(selRes) && selRes.ok) {
       return { ...selRes, method: 'select_native_setter' };
     }
-    return isObj(selRes) ? selRes : { ok: false, error: `Failed to select option for: ${selector}` };
+    return isObj(selRes) ? selRes : { ok: false, blocked_by: 'unsupported_control', error: `Failed to select option for: ${selector}` };
   }
 
-  // 2. Radio / checkbox: trusted CDP click on input or resolved <label>
+  // 2. Radio / checkbox: trusted CDP click on input or resolved <label>, or radio group option match
   if (info.type === 'checkbox' || info.type === 'radio') {
+    const isBooleanLiteral = /^(?:true|false|1|0|yes|no|on|off|checked|unchecked)$/i.test(strValue.trim());
+    if (info.type === 'radio' && !isBooleanLiteral && strValue.trim()) {
+      const radioRes = await evalInPage(client, buildRadioGroupSelectExpression(selector, strValue), { timeoutMs });
+      if (radioRes?.found && radioRes.matched && radioRes.checked) {
+        return {
+          ok: true,
+          filled: true,
+          trusted: false,
+          method: 'radio_group_option',
+          selector,
+          tag: info.tag,
+          type: info.type,
+          read_back_value: radioRes.value || radioRes.label || strValue,
+        };
+      }
+      if (radioRes?.found && !radioRes.matched) {
+        return {
+          ok: false,
+          filled: false,
+          blocked_by: 'unsupported_control',
+          selector,
+          error: `No matching radio option for "${strValue}" in group ${selector}.`,
+          available_options: radioRes.available || [],
+        };
+      }
+    }
     const wantChecked = /^(?:true|1|yes|on|checked)$/i.test(strValue.trim());
     if (Boolean(info.checked) !== wantChecked && info.has_coords && Number.isFinite(info.x) && Number.isFinite(info.y)) {
       try {
@@ -3195,7 +3985,7 @@ export async function fillCdpSelector(client, selector, value, {
       }
     }
     const jsCheck = await evalInPage(client, buildFillExpression(selector, strValue), { timeoutMs });
-    return isObj(jsCheck) ? jsCheck : { ok: false, error: `Failed to set ${info.type}: ${selector}` };
+    return isObj(jsCheck) ? jsCheck : { ok: false, blocked_by: 'unsupported_control', error: `Failed to set ${info.type}: ${selector}` };
   }
 
   // 2.5. Combobox / Typeahead (role="combobox", aria-autocomplete, React-Select, LinkedIn Location/Skills)
@@ -3235,11 +4025,15 @@ export async function fillCdpSelector(client, selector, value, {
       if (strValue.length > 0) {
         await client.send('Input.insertText', { text: strValue }, { timeoutMs: Math.min(timeoutMs, 8000) });
       }
-      if (optionWaitMs > 0) {
-        await sleepImpl(optionWaitMs);
+      // Bounded polling for dynamic listbox option rendering
+      let opt = null;
+      const optDeadline = Date.now() + Math.max(150, Number(optionWaitMs) || 900);
+      while (true) {
+        opt = await evalInPage(client, buildFindComboboxOptionExpression(strValue), { timeoutMs: 4000 }).catch(() => null);
+        if (opt?.found && Number.isFinite(opt.x) && Number.isFinite(opt.y)) break;
+        if (Date.now() >= optDeadline) break;
+        await sleepImpl(150);
       }
-
-      const opt = await evalInPage(client, buildFindComboboxOptionExpression(strValue), { timeoutMs: 4000 }).catch(() => null);
       // SEC-P0-02: Never blindly dispatch Enter inside a form when no visible selectable option is verified
       // (Enter triggers HTML implicit form submission). Only commit via clicking a verified visible option;
       // otherwise fail closed.
@@ -3370,6 +4164,8 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
     company: null,
     jobTitle: null,
     cvFile: null,
+    expectedSha256: null,
+    requirePdf: false,
     attemptId: null,
     targetText: null,
     formHash: null,
@@ -3758,22 +4554,53 @@ export function parseCdpArgs(argv = [], { defaultJson = false } = {}) {
       parsed.maxChars = n;
       continue;
     }
-    if (a === '--target') {
+    if (a === '--target' || a === '--target-id') {
       const next = args[++i];
       if (!next || next.startsWith('-')) {
-        parsed.error = '--target requires a CDP target ID.';
+        parsed.error = `${a} requires a CDP target ID.`;
         return parsed;
       }
-      parsed.targetId = next;
+      parsed.targetId = next.trim();
       continue;
     }
     if (a.startsWith('--target=')) {
-      const val = a.slice(9);
+      const val = a.slice(9).trim();
       if (!val) {
         parsed.error = '--target= requires a CDP target ID.';
         return parsed;
       }
       parsed.targetId = val;
+      continue;
+    }
+    if (a.startsWith('--target-id=')) {
+      const val = a.slice(12).trim();
+      if (!val) {
+        parsed.error = '--target-id= requires a CDP target ID.';
+        return parsed;
+      }
+      parsed.targetId = val;
+      continue;
+    }
+    if (a === '--require-pdf') {
+      parsed.requirePdf = true;
+      continue;
+    }
+    if (a === '--expected-sha256') {
+      const next = args[++i];
+      if (!next || !/^[0-9a-f]{64}$/i.test(next)) {
+        parsed.error = '--expected-sha256 requires a 64-character SHA-256 hex digest.';
+        return parsed;
+      }
+      parsed.expectedSha256 = next.toLowerCase();
+      continue;
+    }
+    if (a.startsWith('--expected-sha256=')) {
+      const val = a.slice(18);
+      if (!val || !/^[0-9a-f]{64}$/i.test(val)) {
+        parsed.error = '--expected-sha256= requires a 64-character SHA-256 hex digest.';
+        return parsed;
+      }
+      parsed.expectedSha256 = val.toLowerCase();
       continue;
     }
     if (a === '--trigger') {
@@ -3892,17 +4719,17 @@ export function getCdpHelpLines() {
   ];
 }
 
-async function connectToActiveTarget({
+export async function reconnectCdpTarget({
   root,
-  port,
+  port = DEFAULT_CDP_PORT,
   portExplicit = false,
-  initialUrl = 'about:blank',
-  targetId,
+  targetId = null,
   urlMatch = null,
-  newTab = false,
-  noLaunch = false,
+  strictTarget = Boolean(targetId || urlMatch),
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  launchTimeoutMs = 15000,
+  maxRetries = 3,
+  retryDelayMs = 150,
+  reconnecting = true,
   home = os.homedir(),
   env = process.env,
   platform = process.platform,
@@ -3911,49 +4738,233 @@ async function connectToActiveTarget({
   detectBrowserImpl = detectHeadlessBrowser,
   spawnImpl = spawn,
   isPortAvailableImpl = isLocalPortAvailable,
+  sleepImpl = sleep,
+} = {}) {
+  const validPort = validateCdpPort(port);
+  const profileDir = resolveChromeProfileDir(root, { home });
+  const attempts = Math.max(1, Number(maxRetries) || 3);
+  let lastErr = null;
+  let currentTarget = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const targets = await fetchCdpJson(validPort, '/json/list', {
+        timeoutMs: Math.min(timeoutMs, 4000),
+        httpRequestImpl,
+      });
+      const selected = selectCdpTarget(targets, {
+        targetId: targetId || currentTarget?.id || null,
+        urlMatch: targetId ? null : urlMatch,
+        strictUrlMatch: Boolean(!targetId && urlMatch),
+        port: validPort,
+      });
+      if (!selected) {
+        const refLabel = targetId ? `--target "${targetId}"` : (urlMatch ? `--url-match "${urlMatch}"` : 'active page');
+        const notFoundErr = makeCdpError(
+          attempt > 1 && currentTarget ? 'target_closed' : 'target_not_found',
+          `No CDP page target found matching ${refLabel} on ${CDP_HOST}:${validPort}.`,
+          { targetId: targetId || currentTarget?.id || null, urlMatch, port: validPort },
+        );
+        lastErr = notFoundErr;
+        if (attempt < attempts && retryDelayMs > 0) {
+          await sleepImpl(retryDelayMs);
+          continue;
+        }
+        throw notFoundErr;
+      }
+      if (typeof selected.webSocketDebuggerUrl !== 'string' || !selected.webSocketDebuggerUrl.trim()) {
+        throw makeCdpError('cdp_connection_failed', `CDP target on ${CDP_HOST}:${validPort} did not return a valid webSocketDebuggerUrl.`);
+      }
+      currentTarget = selected;
+      const client = new CdpClient(selected.webSocketDebuggerUrl, {
+        port: validPort,
+        WebSocketImpl,
+        defaultTimeoutMs: timeoutMs,
+      });
+      await client.connect();
+      writeRecordedCdpSession(profileDir, {
+        targetId: selected.id || null,
+        port: validPort,
+        url: selected.url || null,
+      });
+      return {
+        chrome: {
+          connected: true,
+          launched: false,
+          host: CDP_HOST,
+          port: validPort,
+          profile_dir: profileDir,
+        },
+        target: selected,
+        client,
+        reconnected: reconnecting,
+        attempts: attempt,
+      };
+    } catch (err) {
+      lastErr = err;
+      const code = classifyCdpError(err);
+      const retryable = code === 'target_not_found' || code === 'target_closed' || code === 'cdp_connection_failed' || code === 'cdp_timeout';
+      if (attempt < attempts && retryable) {
+        if (retryDelayMs > 0) await sleepImpl(retryDelayMs);
+        continue;
+      }
+      if (reconnecting && code !== 'target_not_found' && code !== 'target_closed') {
+        throw makeCdpError(
+          'session_reconnect_failed',
+          `Failed to reconnect to CDP target "${targetId || urlMatch || 'active'}" after ${attempt} attempt(s): ${err instanceof Error ? err.message : String(err)}`,
+          { targetId: targetId || null, urlMatch, port: validPort, causeCode: code },
+        );
+      }
+      throw err;
+    }
+  }
+  throw lastErr || makeCdpError(
+    strictTarget ? 'target_not_found' : 'session_reconnect_failed',
+    `Unable to reconnect CDP target on ${CDP_HOST}:${validPort}.`,
+  );
+}
+
+async function connectToActiveTarget({
+  root,
+  port,
+  portExplicit = false,
+  initialUrl = 'about:blank',
+  targetId = null,
+  urlMatch = null,
+  newTab = false,
+  noLaunch = false,
+  allowSessionLookup = true,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  launchTimeoutMs = 15000,
+  maxRetries = 3,
+  retryDelayMs = 150,
+  home = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  httpRequestImpl = httpRequestLocalCdp,
+  WebSocketImpl = globalThis.WebSocket,
+  detectBrowserImpl = detectHeadlessBrowser,
+  spawnImpl = spawn,
+  isPortAvailableImpl = isLocalPortAvailable,
+  sleepImpl = sleep,
 }) {
-  const chrome = await ensureCdpChrome({
-    root,
-    port,
-    portExplicit,
-    initialUrl,
-    home,
-    env,
-    platform,
-    launch: !noLaunch,
-    launchTimeoutMs,
-    httpRequestImpl,
-    detectBrowserImpl,
-    spawnImpl,
-    isPortAvailableImpl,
-  });
+  const strictTarget = Boolean((targetId || urlMatch) && !newTab);
+  const effectiveLaunch = Boolean(!noLaunch && !strictTarget);
+  let chrome;
+  try {
+    chrome = await ensureCdpChrome({
+      root,
+      port,
+      portExplicit,
+      initialUrl,
+      home,
+      env,
+      platform,
+      launch: effectiveLaunch,
+      launchTimeoutMs,
+      httpRequestImpl,
+      detectBrowserImpl,
+      spawnImpl,
+      isPortAvailableImpl,
+    });
+  } catch (err) {
+    if (err && typeof err.cdpErrorCode === 'string') throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    const wrapped = makeCdpError(classifyCdpError(err, 'cdp_connection_failed'), msg, {
+      fallbackCommand: err?.fallbackCommand,
+      port: err?.port,
+      profileDir: err?.profileDir,
+    });
+    throw wrapped;
+  }
   const activePort = chrome.port;
+  const profileDir = chrome.profile_dir || resolveChromeProfileDir(root, { home });
 
   let target = null;
   if (newTab) {
     target = await createCdpBlankTab(activePort, { httpRequestImpl });
+  } else if (strictTarget) {
+    const conn = await reconnectCdpTarget({
+      root,
+      port: activePort,
+      portExplicit: true,
+      targetId,
+      urlMatch,
+      strictTarget: true,
+      timeoutMs,
+      maxRetries,
+      retryDelayMs,
+      reconnecting: false,
+      home,
+      env,
+      platform,
+      httpRequestImpl,
+      WebSocketImpl,
+      detectBrowserImpl,
+      spawnImpl,
+      isPortAvailableImpl,
+      sleepImpl,
+    });
+    conn.chrome = chrome;
+    return conn;
   } else {
     const targets = await fetchCdpJson(activePort, '/json/list', { timeoutMs: 4000, httpRequestImpl });
-    target = selectCdpTarget(targets, { targetId, urlMatch, port: activePort });
-    if (!target) {
-      if (targetId) {
-        throw new Error(`No CDP page target found matching --target "${targetId}" on ${CDP_HOST}:${activePort}.`);
+    const recorded = allowSessionLookup ? readRecordedCdpSession(profileDir) : null;
+    if (recorded?.targetId) {
+      target = selectCdpTarget(targets, { targetId: recorded.targetId, port: activePort });
+      if (!target) {
+        throw makeCdpError(
+          'target_not_found',
+          `Stale recorded CDP session target "${recorded.targetId}" no longer exists on ${CDP_HOST}:${activePort}. Refusing to switch to another tab; run \`veycraft cdp open <url>\` or specify \`--target-id\`.`,
+          { targetId: recorded.targetId, port: activePort },
+        );
       }
+    }
+    if (!target) {
+      target = selectCdpTarget(targets, { targetId, urlMatch, port: activePort });
+    }
+    if (!target) {
       target = await createCdpBlankTab(activePort, { httpRequestImpl });
     }
   }
 
   if (!target || typeof target.webSocketDebuggerUrl !== 'string') {
-    throw new Error(`CDP target on ${CDP_HOST}:${activePort} did not return a valid webSocketDebuggerUrl.`);
+    throw makeCdpError('cdp_connection_failed', `CDP target on ${CDP_HOST}:${activePort} did not return a valid webSocketDebuggerUrl.`);
   }
 
-  const client = new CdpClient(target.webSocketDebuggerUrl, {
-    port: activePort,
-    WebSocketImpl,
-    defaultTimeoutMs: timeoutMs,
-  });
-  await client.connect();
-  return { chrome, target, client };
+  const attempts = Math.max(1, Number(maxRetries) || 3);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let activeTarget = target;
+    if (attempt > 1 && activeTarget?.id) {
+      const refreshedTargets = await fetchCdpJson(activePort, '/json/list', { timeoutMs: 3000, httpRequestImpl }).catch(() => null);
+      const refreshed = selectCdpTarget(refreshedTargets, { targetId: activeTarget.id, port: activePort });
+      if (refreshed) activeTarget = refreshed;
+    }
+    const client = new CdpClient(activeTarget.webSocketDebuggerUrl, {
+      port: activePort,
+      WebSocketImpl,
+      defaultTimeoutMs: timeoutMs,
+    });
+    try {
+      await client.connect();
+      writeRecordedCdpSession(profileDir, {
+        targetId: activeTarget.id || null,
+        port: activePort,
+        url: activeTarget.url || null,
+      });
+      return { chrome, target: activeTarget, client };
+    } catch (err) {
+      lastErr = err;
+      const code = classifyCdpError(err);
+      if (attempt < attempts && (code === 'cdp_connection_failed' || code === 'target_closed' || code === 'cdp_timeout')) {
+        if (retryDelayMs > 0) await sleepImpl(retryDelayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || makeCdpError('cdp_connection_failed', `Failed to connect to CDP target on ${CDP_HOST}:${activePort}.`);
 }
 
 export async function runCdpCli(root, argv = [], {
@@ -4012,6 +5023,7 @@ export async function runCdpCli(root, argv = [], {
     port, portExplicit, targetId, urlMatch, trigger, combobox, fieldsOnly, useStdin, confirmSubmit,
     approvalToken, jobId, company, jobTitle, cvFile, attemptId, targetText, formHash, ttlSeconds, resetBrowser, launch,
     waitSelector, waitText, waitUrl, jitterMinMs, jitterMaxMs, timeoutMs, timeoutExplicit, maxChars, newTab, noLaunch,
+    requirePdf, expectedSha256,
   } = parsed;
   const applyOptionalJitter = async () => {
     if (jitterMinMs === null && jitterMaxMs === null) return null;
@@ -4042,6 +5054,33 @@ export async function runCdpCli(root, argv = [], {
     }
     return null;
   };
+  const runTargetOperation = async (connectOpts, fn) => {
+    let conn = await connectToActiveTarget({ ...connectOpts, sleepImpl });
+    try {
+      return await fn(conn);
+    } catch (err) {
+      const code = classifyCdpError(err);
+      const lockedTargetId = conn?.target?.id || connectOpts.targetId || null;
+      if ((code === 'target_closed' || code === 'cdp_connection_failed') && lockedTargetId) {
+        await conn.client.close().catch(() => {});
+        conn = await reconnectCdpTarget({
+          ...connectOpts,
+          port: conn?.chrome?.port || connectOpts.port,
+          targetId: lockedTargetId,
+          urlMatch: null,
+          strictTarget: true,
+          reconnecting: true,
+          sleepImpl,
+        });
+        return await fn(conn);
+      }
+      throw err;
+    } finally {
+      await conn?.client?.close().catch(() => {});
+    }
+  };
+
+  try {
 
   if (parsed.subcommand === 'approve-submit') {
     let safeJobUrl;
@@ -4234,6 +5273,91 @@ export async function runCdpCli(root, argv = [], {
       };
     }
 
+    const liveMissingRequired = Array.isArray(liveInspect.missing_required_fields) ? liveInspect.missing_required_fields : [];
+    if (liveMissingRequired.length > 0) {
+      const names = liveMissingRequired.map(f => f.label || f.key).filter(Boolean).join(', ');
+      const msg = `Refusing programmatic approval: required field(s) remain incomplete in live browser (${names}).`;
+      return {
+        exitCode: 1,
+        json: parsed.json,
+        data: { ok: false, approved: false, blocked_by: 'incomplete_required_fields', missing_required_fields: liveMissingRequired, error: msg },
+        lines: [msg],
+      };
+    }
+
+    let appStateMatch = findApplicationStateByJobId(root, jobId, { home });
+    const boundPdfPath = normalizePdfBindingPath(verifiedCvPath || verifiedCvFilename || appStateMatch?.state?.pdf_path || null, root);
+    const boundPdfSha256 = resolvePdfFileSha256IfPresent(root, boundPdfPath, { home }) || appStateMatch?.state?.pdf_sha256 || null;
+    const boundOrigin = extractApplicationOrigin(liveUrl || safeJobUrl);
+    const { payload_sha256: livePayloadSha256 } = computeApplicationPayloadSha256({
+      jobId,
+      company,
+      url: liveUrl || safeJobUrl,
+      origin: boundOrigin,
+      pdfPath: boundPdfPath,
+      pdfSha256: boundPdfSha256,
+      formStateSha256: liveFormHash,
+      answers: effectiveAnswers,
+    });
+
+    if (appStateMatch && appStateMatch.state?.current_state !== 'ready_for_approval') {
+      // Allow live DOM verification inside approve-submit to advance `fields_filling` -> `fields_verified` -> `ready_for_approval`
+      // ONLY when PDF is already validated, upload is verified, and live DOM proves 0 missing required fields.
+      const st = appStateMatch.state;
+      const canVerifyFromLiveDom =
+        st.current_state === 'fields_filling' &&
+        st.pdf_validated === true &&
+        Boolean(st.pdf_sha256 || boundPdfSha256) &&
+        (st.upload_verified === true || uploadedFiles.length === 0) &&
+        liveMissingRequired.length === 0 &&
+        !missingRequiredUpload;
+
+      if (canVerifyFromLiveDom) {
+        transitionApplicationState(root, appStateMatch.folder_rel, {
+          toState: 'fields_verified',
+          reason: 'Live DOM inspection verified all required fields completed in Chrome.',
+          ctx: {
+            form_read_back_verified: true,
+            mismatches_count: 0,
+            page_identity_valid: true,
+          },
+          metadata: { form_state_sha256: liveFormHash },
+        }, { home });
+        const readyDoc = transitionApplicationState(root, appStateMatch.folder_rel, {
+          toState: 'ready_for_approval',
+          reason: 'Live DOM pre-approval inspection confirmed readiness.',
+          ctx: {
+            pdf_validated: true,
+            pdf_sha256: st.pdf_sha256 || boundPdfSha256,
+            has_resume_upload: uploadedFiles.length > 0,
+            upload_verified: true,
+            form_read_back_verified: true,
+            mismatches_count: 0,
+            missing_required_count: 0,
+            unsupported_controls_count: 0,
+            blocking_issues_count: 0,
+            form_state_sha256: liveFormHash,
+            payload_sha256: livePayloadSha256,
+          },
+          metadata: {
+            pdf_path: boundPdfPath,
+            pdf_sha256: st.pdf_sha256 || boundPdfSha256,
+            form_state_sha256: liveFormHash,
+            payload_sha256: livePayloadSha256,
+          },
+        }, { home });
+        appStateMatch = { ...appStateMatch, state: readyDoc };
+      } else {
+        const msg = `Refusing programmatic approval: application "${jobId}" is in state "${st.current_state || 'unknown'}", not "ready_for_approval".`;
+        return {
+          exitCode: 1,
+          json: parsed.json,
+          data: { ok: false, approved: false, blocked_by: 'not_ready_for_approval', current_state: st.current_state || null, error: msg },
+          lines: [msg],
+        };
+      }
+    }
+
     const uploadStatusSummary = uploadedFiles.length > 0
       ? uploadedFiles.map(u => `${u.field}: ${u.status === 'attached' ? `ATTACHED (${u.files.join(', ')})` : 'EMPTY'}`).join('; ')
       : (verifiedCvFilename ? `Declared CV: ${verifiedCvFilename} (no <input type="file"> on this final review step)` : 'No file input detected on this page');
@@ -4326,6 +5450,11 @@ export async function runCdpCli(root, argv = [], {
       company,
       jobTitle: verifiedJobTitle,
       cvFile: verifiedCvPath || verifiedCvFilename,
+      pdfPath: boundPdfPath,
+      pdfSha256: boundPdfSha256,
+      payloadSha256: livePayloadSha256,
+      answers: effectiveAnswers,
+      applicationOrigin: boundOrigin,
       uploadedFiles: attachedFilenames,
       answersCount: effectiveAnswers.length,
       url: liveUrl || safeJobUrl,
@@ -4335,7 +5464,23 @@ export async function runCdpCli(root, argv = [], {
       formStateSha256: liveFormHash,
       ttlSeconds,
       confirmedVia: 'interactive_tty',
+      requireReadyState: Boolean(appStateMatch),
     }, { home });
+    if (appStateMatch?.folder_rel) {
+      transitionApplicationState(root, appStateMatch.folder_rel, {
+        toState: 'approved_for_submission',
+        reason: `Issued single-use approval ${created.approval_id}`,
+        ctx: {
+          approval_id: created.approval_id,
+          payload_sha256: created.grant.payload_sha256,
+          bound_payload_sha256: created.grant.payload_sha256,
+          form_state_sha256: created.grant.form_state_sha256,
+          pdf_sha256: created.grant.pdf_sha256,
+          missing_required_count: 0,
+          unsupported_controls_count: 0,
+        },
+      }, { home });
+    }
     const data = {
       ok: true,
       approved: true,
@@ -4345,6 +5490,10 @@ export async function runCdpCli(root, argv = [], {
       company: created.grant.company,
       job_title: created.grant.job_title,
       cv_file: created.grant.cv_file,
+      pdf_path: created.grant.pdf_path,
+      pdf_sha256: created.grant.pdf_sha256,
+      payload_sha256: created.grant.payload_sha256,
+      application_origin: created.grant.application_origin,
       uploaded_files: created.grant.uploaded_files,
       answers_verified_count: created.grant.answers_count,
       normalized_url: created.grant.normalized_url,
@@ -4547,6 +5696,7 @@ export async function runCdpCli(root, argv = [], {
         urlMatch,
         newTab: effectiveNewTab,
         noLaunch,
+        allowSessionLookup: false,
         timeoutMs,
         launchTimeoutMs: Math.min(timeoutMs, 15000),
         home,
@@ -4557,6 +5707,7 @@ export async function runCdpCli(root, argv = [], {
         detectBrowserImpl,
         spawnImpl,
         isPortAvailableImpl,
+        sleepImpl,
       });
     } catch (err) {
       if (isLogin) {
@@ -4676,7 +5827,7 @@ export async function runCdpCli(root, argv = [], {
             lines: [blockMsg],
           };
         }
-        throw new Error(`Navigation to "${safeUrl}" failed: ${nav.errorText}`);
+        throw makeCdpError('navigation_failed', `Navigation to "${safeUrl}" failed: ${nav.errorText}`, { url: safeUrl, errorText: nav.errorText });
       }
       await loadPromise;
       await sleepImpl(250);
@@ -4732,6 +5883,12 @@ export async function runCdpCli(root, argv = [], {
         }
       }
 
+      writeRecordedCdpSession(chrome.profile_dir, {
+        targetId: target.id || null,
+        port: chrome.port,
+        url: finalUrl || safeUrl,
+      });
+
       const fallbackCommand = isLogin
         ? buildLoginFallbackCommand({
             binary: chrome.binary || detectBrowserImpl({ platform, env, home }),
@@ -4782,7 +5939,7 @@ export async function runCdpCli(root, argv = [], {
   }
 
   if (parsed.subcommand === 'snapshot') {
-    const { target, client } = await connectToActiveTarget({
+    return await runTargetOperation({
       root,
       port,
       portExplicit,
@@ -4797,8 +5954,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
-    });
-    try {
+    }, async ({ target, client }) => {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '');
       if (cbBlocked) return cbBlocked;
       await client.send('Runtime.enable');
@@ -4820,9 +5976,7 @@ export async function runCdpCli(root, argv = [], {
         ...(data.text ? ['', data.text] : []),
       ];
       return { exitCode: 0, json: parsed.json, data, lines };
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   if (parsed.subcommand === 'eval') {
@@ -4836,7 +5990,7 @@ export async function runCdpCli(root, argv = [], {
         lines: [evalValidation.error],
       };
     }
-    const { target, client } = await connectToActiveTarget({
+    return await runTargetOperation({
       root,
       port,
       portExplicit,
@@ -4851,8 +6005,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
-    });
-    try {
+    }, async ({ target, client }) => {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '');
       if (cbBlocked) return cbBlocked;
       await client.send('Runtime.enable');
@@ -4874,9 +6027,7 @@ export async function runCdpCli(root, argv = [], {
         data,
         lines: [typeof result === 'string' ? result : JSON.stringify(result, null, 2)],
       };
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   if (parsed.subcommand === 'click') {
@@ -4897,6 +6048,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
+      sleepImpl,
     });
     try {
       await client.send('Runtime.enable');
@@ -5112,6 +6264,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
+      sleepImpl,
     });
     try {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '', { selector });
@@ -5178,6 +6331,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
+      sleepImpl,
     });
     try {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '');
@@ -5247,7 +6401,7 @@ export async function runCdpCli(root, argv = [], {
   if (parsed.subcommand === 'wait') {
     const waitBudgetMs = timeoutExplicit ? timeoutMs : 10000;
     const pollIntervalMs = 120;
-    const { target, client } = await connectToActiveTarget({
+    return await runTargetOperation({
       root,
       port,
       portExplicit,
@@ -5262,8 +6416,7 @@ export async function runCdpCli(root, argv = [], {
       WebSocketImpl,
       detectBrowserImpl,
       spawnImpl,
-    });
-    try {
+    }, async ({ target, client }) => {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '');
       if (cbBlocked) return cbBlocked;
       await client.send('Runtime.enable');
@@ -5330,9 +6483,7 @@ export async function runCdpCli(root, argv = [], {
         },
         lines: [errMsg],
       };
-    } finally {
-      await client.close();
-    }
+    });
   }
 
   if (parsed.subcommand === 'upload') {
@@ -5341,7 +6492,14 @@ export async function runCdpCli(root, argv = [], {
     const rawFilePath = hasExplicitTrigger && parsed.positionals.length === 1
       ? parsed.positionals[0]
       : parsed.positionals.slice(1).join(' ');
-    const validatedFile = validateLocalUploadPath(rawFilePath, { root, source, home, cwd });
+    const validatedFile = validateLocalUploadPath(rawFilePath, {
+      root,
+      source,
+      home,
+      cwd,
+      requirePdf,
+      expectedSha256,
+    });
     await applyOptionalJitter();
     const { target, client } = await connectToActiveTarget({
       root,
@@ -5359,15 +6517,149 @@ export async function runCdpCli(root, argv = [], {
       detectBrowserImpl,
       spawnImpl,
       isPortAvailableImpl,
+      sleepImpl,
     });
+
+    const pollAndVerifyUploadDom = async ({ verifySelector = null, verifyTrigger = null, method = 'direct_file_input', extraData = {} } = {}) => {
+      const started = Date.now();
+      const pendingDeadline = started + Math.min(timeoutMs, 2500);
+      const unconfirmedDeadline = started + Math.min(timeoutMs, 800);
+      let firstProbe = true;
+      let lastState = null;
+
+      while (true) {
+        let probe;
+        try {
+          probe = await evalInPage(
+            client,
+            buildVerifyUploadDomExpression({
+              selector: verifySelector,
+              triggerSelector: verifyTrigger,
+              expectedName: validatedFile.basename,
+              dispatchEvents: firstProbe && method === 'direct_file_input',
+            }),
+            { timeoutMs: Math.min(timeoutMs, 5000) },
+          );
+        } catch (probeErr) {
+          lastState = {
+            upload_state: 'upload_unconfirmed',
+            verified: false,
+            attached_files: [],
+            read_back_size: null,
+            dom_confirmed: false,
+            reason: `Upload DOM verification failed: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+          };
+          break;
+        }
+        firstProbe = false;
+        const state = evaluateUploadVerificationState(probe, {
+          expectedName: validatedFile.basename,
+          expectedSize: validatedFile.size,
+        });
+        lastState = state;
+
+        if (state.upload_state === 'upload_rejected' || state.upload_state === 'upload_failed') {
+          break;
+        }
+        if (state.upload_state === 'upload_verified') {
+          const hasRichProbe = isObj(probe) && Array.isArray(probe.files);
+          if (hasRichProbe && !probe.dom_confirmed && !probe.upload_pending && method === 'direct_file_input' && Date.now() - started < 100) {
+            await sleepImpl(120);
+            const recheck = await evalInPage(
+              client,
+              buildVerifyUploadDomExpression({
+                selector: verifySelector,
+                triggerSelector: verifyTrigger,
+                expectedName: validatedFile.basename,
+                dispatchEvents: false,
+              }),
+              { timeoutMs: Math.min(timeoutMs, 5000) },
+            ).catch(() => null);
+            if (recheck) {
+              const recheckedState = evaluateUploadVerificationState(recheck, {
+                expectedName: validatedFile.basename,
+                expectedSize: validatedFile.size,
+              });
+              lastState = recheckedState;
+              if (recheckedState.upload_state === 'upload_pending') {
+                if (Date.now() < pendingDeadline) {
+                  await sleepImpl(120);
+                  continue;
+                }
+                break;
+              }
+            }
+          }
+          break;
+        }
+
+        const deadline = state.upload_state === 'upload_pending' ? pendingDeadline : unconfirmedDeadline;
+        if (Date.now() >= deadline) break;
+        await sleepImpl(120);
+      }
+
+      const finalState = lastState || {
+        upload_state: 'upload_unconfirmed',
+        verified: false,
+        input_file_selected: false,
+        visible_attachment_confirmed: false,
+        server_receipt_verified: false,
+        verification_scope: 'unconfirmed',
+        attached_files: [],
+        read_back_size: null,
+        dom_confirmed: false,
+        reason: `Uploaded file "${validatedFile.basename}" could not be confirmed in the DOM.`,
+      };
+      const verified = finalState.upload_state === 'upload_verified';
+      const verificationScope = finalState.verification_scope || (
+        verified
+          ? (finalState.dom_confirmed ? 'visible_attachment_confirmed' : 'browser_input_selected_pending_submit')
+          : 'unconfirmed'
+      );
+      const data = {
+        ok: verified,
+        uploaded: verified,
+        upload_state: finalState.upload_state,
+        method,
+        verification_scope: verificationScope,
+        input_file_selected: Boolean(finalState.input_file_selected ?? verified),
+        visible_attachment_confirmed: Boolean(finalState.visible_attachment_confirmed ?? finalState.dom_confirmed),
+        server_receipt_verified: Boolean(finalState.server_receipt_verified === true),
+        transfer_mode: finalState.dom_confirmed ? 'ats_ui_confirmed_check_async' : 'deferred_until_form_submit',
+        target_id: target.id || null,
+        selector: verifySelector || verifyTrigger,
+        ...(verifyTrigger ? { trigger: verifyTrigger } : {}),
+        ...extraData,
+        file_path: validatedFile.resolved,
+        filename: validatedFile.basename,
+        size_bytes: validatedFile.size,
+        sha256: validatedFile.sha256,
+        read_back_size: finalState.read_back_size,
+        dom_confirmed: finalState.dom_confirmed,
+        ...(finalState.confirmation_text ? { confirmation_text: finalState.confirmation_text } : {}),
+        attached_files: finalState.attached_files,
+        ...(!verified ? { blocked_by: finalState.upload_state, error: finalState.reason } : {}),
+      };
+      const scopeSummary = verificationScope === 'visible_attachment_confirmed'
+        ? 'visible ATS confirmation (client DOM)'
+        : 'browser input attached (transfer deferred until submit)';
+      return {
+        exitCode: verified ? 0 : 1,
+        json: parsed.json,
+        data,
+        lines: [
+          verified
+            ? `Uploaded "${data.filename}" (${data.size_bytes} bytes, ${data.upload_state}, ${scopeSummary}) -> ${data.selector}`
+            : `Upload ${data.upload_state}: ${data.error}`,
+        ],
+      };
+    };
 
     const runFileChooserInterception = async (triggerSelector) => {
       await client.send('Page.enable', {}, { timeoutMs });
       await client.send('DOM.enable', {}, { timeoutMs });
       await client.send('Runtime.enable', {}, { timeoutMs });
 
-      // SEC-P0-01: Inspect and validate the trigger BEFORE enabling chooser interception or clicking.
-      // NEVER allow `cdp upload --trigger` or an upload fallback to click a Submit, ambiguous, or non-upload element.
       const triggerInspect = await evalInPage(
         client,
         buildInspectTargetForClickExpression(triggerSelector),
@@ -5380,6 +6672,8 @@ export async function runCdpCli(root, argv = [], {
           json: parsed.json,
           data: {
             ok: false,
+            uploaded: false,
+            upload_state: 'upload_rejected',
             blocked_by: triggerValidation.blocked_by,
             target_id: target.id || null,
             selector: selector || triggerSelector,
@@ -5403,7 +6697,15 @@ export async function runCdpCli(root, argv = [], {
           return {
             exitCode: 1,
             json: parsed.json,
-            data: { ok: false, target_id: target.id || null, selector: selector || triggerSelector, trigger: triggerSelector, error: errMsg },
+            data: {
+              ok: false,
+              uploaded: false,
+              upload_state: 'upload_failed',
+              target_id: target.id || null,
+              selector: selector || triggerSelector,
+              trigger: triggerSelector,
+              error: errMsg,
+            },
             lines: [errMsg],
           };
         }
@@ -5414,7 +6716,15 @@ export async function runCdpCli(root, argv = [], {
           return {
             exitCode: 1,
             json: parsed.json,
-            data: { ok: false, target_id: target.id || null, selector: selector || triggerSelector, trigger: triggerSelector, error: errMsg },
+            data: {
+              ok: false,
+              uploaded: false,
+              upload_state: 'upload_failed',
+              target_id: target.id || null,
+              selector: selector || triggerSelector,
+              trigger: triggerSelector,
+              error: errMsg,
+            },
             lines: [errMsg],
           };
         }
@@ -5422,25 +6732,12 @@ export async function runCdpCli(root, argv = [], {
           backendNodeId: chooserBackendNodeId,
           files: [validatedFile.resolved],
         }, { timeoutMs });
-        const data = {
-          ok: true,
-          uploaded: true,
+        return await pollAndVerifyUploadDom({
+          verifySelector: selector || null,
+          verifyTrigger: triggerSelector,
           method: 'file_chooser_interception',
-          target_id: target.id || null,
-          selector: selector || triggerSelector,
-          trigger: triggerSelector,
-          backend_node_id: chooserBackendNodeId,
-          file_path: validatedFile.resolved,
-          filename: validatedFile.basename,
-          size_bytes: validatedFile.size,
-          attached_files: [validatedFile.basename],
-        };
-        return {
-          exitCode: 0,
-          json: parsed.json,
-          data,
-          lines: [`Uploaded "${data.filename}" (${data.size_bytes} bytes) via CDP file chooser interception -> ${triggerSelector}`],
-        };
+          extraData: { backend_node_id: chooserBackendNodeId },
+        });
       } finally {
         await client.send('Page.setInterceptFileChooserDialog', { enabled: false }, { timeoutMs: 3000 }).catch(() => {});
       }
@@ -5449,7 +6746,6 @@ export async function runCdpCli(root, argv = [], {
     try {
       const cbBlocked = enforceTargetCircuitBreaker(target.url || '', { selector: selector || trigger });
       if (cbBlocked) return cbBlocked;
-      // Explicit --trigger without a separate <input type="file"> selector goes straight to File Chooser Interception.
       if (hasExplicitTrigger && !selector) {
         return await runFileChooserInterception(trigger);
       }
@@ -5457,63 +6753,71 @@ export async function runCdpCli(root, argv = [], {
       await client.send('DOM.enable', {}, { timeoutMs });
       await client.send('Runtime.enable', {}, { timeoutMs });
 
-      const doc = await client.send('DOM.getDocument', { depth: -1, pierce: true }, { timeoutMs });
-      const rootNodeId = doc?.root?.nodeId;
-      let nodeId = 0;
-      let backendNodeId = null;
+      const resolveFileInputTarget = async () => {
+        const doc = await client.send('DOM.getDocument', { depth: -1, pierce: true }, { timeoutMs });
+        const rootNodeId = doc?.root?.nodeId;
+        let foundNodeId = 0;
+        let foundBackendNodeId = null;
 
-      if (Number.isInteger(rootNodeId) && rootNodeId > 0) {
-        const queried = await client.send('DOM.querySelector', { nodeId: rootNodeId, selector }, { timeoutMs }).catch(() => null);
-        if (Number.isInteger(queried?.nodeId) && queried.nodeId > 0) {
-          nodeId = queried.nodeId;
+        if (Number.isInteger(rootNodeId) && rootNodeId > 0) {
+          const queried = await client.send('DOM.querySelector', { nodeId: rootNodeId, selector }, { timeoutMs }).catch(() => null);
+          if (Number.isInteger(queried?.nodeId) && queried.nodeId > 0) {
+            foundNodeId = queried.nodeId;
+          }
         }
-      }
 
-      // Deep discovery fallback: light DOM + open Shadow DOM + same-origin iframes
-      if (!nodeId) {
-        const deepEval = await client.send('Runtime.evaluate', {
-          expression: `(() => {
-            const sel = ${JSON.stringify(String(selector))};
-            const findDeep = (rootNode) => {
-              try {
-                const direct = rootNode.querySelector(sel);
-                if (direct) return direct;
-              } catch { return null; }
-              for (const el of Array.from(rootNode.querySelectorAll('*'))) {
-                if (el.shadowRoot) {
-                  const nested = findDeep(el.shadowRoot);
-                  if (nested) return nested;
+        if (!foundNodeId) {
+          const deepEval = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const sel = ${JSON.stringify(String(selector))};
+              const findDeep = (rootNode) => {
+                try {
+                  const direct = rootNode.querySelector(sel);
+                  if (direct) return direct;
+                } catch { return null; }
+                for (const el of Array.from(rootNode.querySelectorAll('*'))) {
+                  if (el.shadowRoot) {
+                    const nested = findDeep(el.shadowRoot);
+                    if (nested) return nested;
+                  }
+                  if (el.tagName === 'IFRAME') {
+                    try {
+                      if (el.contentDocument) {
+                        const inFrame = findDeep(el.contentDocument);
+                        if (inFrame) return inFrame;
+                      }
+                    } catch { /* cross-origin iframe */ }
+                  }
                 }
-                if (el.tagName === 'IFRAME') {
-                  try {
-                    if (el.contentDocument) {
-                      const inFrame = findDeep(el.contentDocument);
-                      if (inFrame) return inFrame;
-                    }
-                  } catch { /* cross-origin iframe */ }
-                }
+                return null;
+              };
+              return findDeep(document);
+            })()`,
+            returnByValue: false,
+          }, { timeoutMs });
+          const objectId = deepEval?.result?.objectId;
+          if (objectId) {
+            const requested = await client.send('DOM.requestNode', { objectId }, { timeoutMs }).catch(() => null);
+            if (Number.isInteger(requested?.nodeId) && requested.nodeId > 0) {
+              foundNodeId = requested.nodeId;
+            } else {
+              const described = await client.send('DOM.describeNode', { objectId }, { timeoutMs }).catch(() => null);
+              if (Number.isInteger(described?.node?.backendNodeId) && described.node.backendNodeId > 0) {
+                foundBackendNodeId = described.node.backendNodeId;
               }
-              return null;
-            };
-            return findDeep(document);
-          })()`,
-          returnByValue: false,
-        }, { timeoutMs });
-        const objectId = deepEval?.result?.objectId;
-        if (objectId) {
-          const requested = await client.send('DOM.requestNode', { objectId }, { timeoutMs }).catch(() => null);
-          if (Number.isInteger(requested?.nodeId) && requested.nodeId > 0) {
-            nodeId = requested.nodeId;
-          } else {
-            const described = await client.send('DOM.describeNode', { objectId }, { timeoutMs }).catch(() => null);
-            if (Number.isInteger(described?.node?.backendNodeId) && described.node.backendNodeId > 0) {
-              backendNodeId = described.node.backendNodeId;
             }
           }
         }
+        return { nodeId: foundNodeId, backendNodeId: foundBackendNodeId };
+      };
+
+      const discoveryDeadline = Date.now() + Math.min(timeoutMs, 1500);
+      let { nodeId, backendNodeId } = await resolveFileInputTarget();
+      while (!nodeId && !backendNodeId && !hasExplicitTrigger && Date.now() < discoveryDeadline) {
+        await sleepImpl(120);
+        ({ nodeId, backendNodeId } = await resolveFileInputTarget());
       }
 
-      // If no <input type="file"> matched directly, fall back to CDP File Chooser Interception when --trigger is set.
       if (!nodeId && !backendNodeId) {
         if (hasExplicitTrigger) {
           return await runFileChooserInterception(trigger);
@@ -5522,9 +6826,39 @@ export async function runCdpCli(root, argv = [], {
         return {
           exitCode: 1,
           json: parsed.json,
-          data: { ok: false, target_id: target.id || null, selector, error: errMsg },
+          data: {
+            ok: false,
+            uploaded: false,
+            upload_state: 'upload_failed',
+            target_id: target.id || null,
+            selector,
+            error: errMsg,
+          },
           lines: [errMsg],
         };
+      }
+
+      const preCheck = await evalInPage(client, buildPreUploadCheckExpression(selector), { timeoutMs: Math.min(timeoutMs, 3000) }).catch(() => null);
+      if (isObj(preCheck) && preCheck.found && preCheck.tag === 'input' && preCheck.type === 'file' && preCheck.accept) {
+        if (!isFileAcceptedByAcceptAttr(preCheck.accept, validatedFile.basename)) {
+          const errMsg = `upload_rejected: Target file input "${selector}" accepts "${preCheck.accept}" which excludes "${validatedFile.basename}".`;
+          return {
+            exitCode: 1,
+            json: parsed.json,
+            data: {
+              ok: false,
+              uploaded: false,
+              upload_state: 'upload_rejected',
+              blocked_by: 'upload_rejected',
+              target_id: target.id || null,
+              selector,
+              accepted_formats: preCheck.accept,
+              filename: validatedFile.basename,
+              error: errMsg,
+            },
+            lines: [errMsg],
+          };
+        }
       }
 
       const setFilesParams = nodeId
@@ -5533,7 +6867,6 @@ export async function runCdpCli(root, argv = [], {
       try {
         await client.send('DOM.setFileInputFiles', setFilesParams, { timeoutMs });
       } catch (setErr) {
-        // Auto-fallback when <selector> matched a trigger button/label instead of <input type="file">
         const triggerTarget = hasExplicitTrigger ? trigger : selector;
         if (/not a file input|file input|invalid node/i.test(String(setErr?.message || '')) || hasExplicitTrigger) {
           return await runFileChooserInterception(triggerTarget);
@@ -5541,56 +6874,11 @@ export async function runCdpCli(root, argv = [], {
         throw setErr;
       }
 
-      const readBack = await evalInPage(client, `(() => {
-        const sel = ${JSON.stringify(String(selector))};
-        const findDeep = (rootNode) => {
-          try {
-            const direct = rootNode.querySelector(sel);
-            if (direct) return direct;
-          } catch { return null; }
-          for (const el of Array.from(rootNode.querySelectorAll('*'))) {
-            if (el.shadowRoot) {
-              const nested = findDeep(el.shadowRoot);
-              if (nested) return nested;
-            }
-            if (el.tagName === 'IFRAME') {
-              try {
-                if (el.contentDocument) {
-                  const inFrame = findDeep(el.contentDocument);
-                  if (inFrame) return inFrame;
-                }
-              } catch { /* cross-origin iframe */ }
-            }
-          }
-          return null;
-        };
-        const el = findDeep(document);
-        if (!el) return { found: false, names: [] };
-        try {
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        } catch { /* ignore */ }
-        const names = Array.from(el.files || []).map(f => String(f.name || ''));
-        return { found: true, names };
-      })()`, { timeoutMs: Math.min(timeoutMs, 5000) }).catch(() => ({ found: true, names: [validatedFile.basename] }));
-
-      const data = {
-        ok: true,
-        uploaded: true,
+      return await pollAndVerifyUploadDom({
+        verifySelector: selector,
+        verifyTrigger: hasExplicitTrigger ? trigger : null,
         method: 'direct_file_input',
-        target_id: target.id || null,
-        selector,
-        file_path: validatedFile.resolved,
-        filename: validatedFile.basename,
-        size_bytes: validatedFile.size,
-        attached_files: Array.isArray(readBack?.names) && readBack.names.length > 0 ? readBack.names : [validatedFile.basename],
-      };
-      return {
-        exitCode: 0,
-        json: parsed.json,
-        data,
-        lines: [`Uploaded "${data.filename}" (${data.size_bytes} bytes) -> ${selector}`],
-      };
+      });
     } finally {
       await client.close();
     }
@@ -5602,4 +6890,391 @@ export async function runCdpCli(root, argv = [], {
     data: { ok: false, error: `Unhandled cdp subcommand "${parsed.subcommand}".` },
     lines: [`Unhandled cdp subcommand "${parsed.subcommand}".`],
   };
+  } catch (cliErr) {
+    const errMsg = cliErr instanceof Error ? cliErr.message : String(cliErr);
+    if (/^upload_rejected:/i.test(errMsg)) {
+      return {
+        exitCode: 1,
+        json: parsed.json,
+        data: {
+          ok: false,
+          uploaded: false,
+          upload_state: 'upload_rejected',
+          blocked_by: 'upload_rejected',
+          error: errMsg,
+        },
+        lines: [errMsg],
+      };
+    }
+    if (cliErr && typeof cliErr.cdpErrorCode === 'string') {
+      const errorCode = classifyCdpError(cliErr);
+      return {
+        exitCode: 1,
+        json: parsed.json,
+        data: {
+          ok: false,
+          error_code: errorCode,
+          ...(cliErr.targetId ? { target_id: cliErr.targetId } : {}),
+          error: errMsg,
+        },
+        lines: [errMsg],
+      };
+    }
+    throw cliErr;
+  }
+}
+
+export async function executeGuardedSubmitClick(root, {
+  selector,
+  approvalToken,
+  jobId = null,
+  company = null,
+  pdfPath = null,
+  pdfSha256 = null,
+  payloadSha256 = null,
+  port = DEFAULT_CDP_PORT,
+  portExplicit = false,
+  targetId = null,
+  urlMatch = null,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  pollTimeoutMs = 5000,
+  pollIntervalMs = 200,
+  _failAfterDispatch = null,
+} = {}, {
+  home = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  sourceRoot = null,
+  httpRequestImpl = httpRequestLocalCdp,
+  WebSocketImpl = globalThis.WebSocket,
+  detectBrowserImpl = detectHeadlessBrowser,
+  spawnImpl = spawn,
+  sleepImpl = sleep,
+  preGuardCheck = null,
+  onAfterApprovalConsumed = null,
+  onBeforeClickDispatch = null,
+} = {}) {
+  const { chrome, target, client } = await connectToActiveTarget({
+    root,
+    port,
+    portExplicit,
+    targetId,
+    urlMatch,
+    noLaunch: true,
+    timeoutMs,
+    home,
+    env,
+    platform,
+    httpRequestImpl,
+    WebSocketImpl,
+    detectBrowserImpl,
+    spawnImpl,
+    sleepImpl,
+  });
+
+  try {
+    await client.send('Runtime.enable');
+    const inspected = await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
+    if (!isObj(inspected) || !inspected.ok) {
+      return {
+        ok: false,
+        dispatched: false,
+        blocked_by: 'submit_target_not_found',
+        target_id: target.id || null,
+        error: inspected?.error || `Submit target "${selector}" not found.`,
+      };
+    }
+
+    const cbCheck = checkWorkspaceCircuitBreaker(root, inspected.url_before || target.url || '', { home });
+    if (!cbCheck.ok) {
+      return {
+        ok: false,
+        dispatched: false,
+        blocked_by: 'circuit_breaker',
+        target_id: target.id || null,
+        error: cbCheck.error,
+      };
+    }
+
+    if (!isLikelyFinalSubmitTarget(inspected, selector)) {
+      return {
+        ok: false,
+        dispatched: false,
+        blocked_by: 'not_a_submit_control',
+        target_id: target.id || null,
+        error: `Target selector "${selector}" is not recognized as a final Submit control.`,
+      };
+    }
+
+    const liveSnapshot = await evalInPage(
+      client,
+      buildSnapshotExpression(DEFAULT_MAX_CHARS, { fieldsOnly: true }),
+      { timeoutMs },
+    );
+    if (isObj(liveSnapshot) && liveSnapshot.auth_or_challenge_detected) {
+      return {
+        ok: false,
+        dispatched: false,
+        blocked_by: liveSnapshot.auth_or_challenge_detected,
+        target_id: target.id || null,
+        error: `Refusing Submit: blocker detected on live page (${liveSnapshot.auth_or_challenge_detected}).`,
+      };
+    }
+
+    if (typeof preGuardCheck === 'function') {
+      const preRes = await preGuardCheck({ chrome, target, inspected, liveSnapshot: isObj(liveSnapshot) ? liveSnapshot : null });
+      if (preRes && preRes.ok === false) {
+        return {
+          ok: false,
+          dispatched: false,
+          blocked_by: preRes.blocked_by || 'precondition_failed',
+          target_id: target.id || null,
+          error: preRes.error || 'Submission precondition failed before consuming approval.',
+        };
+      }
+    }
+
+    const guard = evaluateCdpSubmitGuard(root, {
+      targetInfo: inspected,
+      liveSnapshot: isObj(liveSnapshot) ? liveSnapshot : null,
+      selector,
+      approvalToken,
+      jobId,
+      company,
+      pdfPath,
+      pdfSha256,
+      payloadSha256,
+      home,
+      sourceRoot,
+    });
+    if (!guard.ok) {
+      return {
+        ok: false,
+        dispatched: false,
+        blocked_by: guard.blocked_by,
+        target_id: target.id || null,
+        gate: guard.gate || null,
+        error: guard.error,
+      };
+    }
+
+    if (typeof onAfterApprovalConsumed === 'function') {
+      await onAfterApprovalConsumed({ approval: guard.approval, target, inspected });
+    }
+    if (typeof onBeforeClickDispatch === 'function') {
+      await onBeforeClickDispatch({ approval: guard.approval, target, inspected });
+    }
+
+    let clickRes;
+    try {
+      clickRes = await clickCdpSelector(client, selector, { timeoutMs, preInspected: inspected });
+    } catch (clickErr) {
+      const errMsg = clickErr instanceof Error ? clickErr.message : String(clickErr);
+      recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+        outcome: 'submission_uncertain',
+        doNotRetry: true,
+      }, { home });
+      return {
+        ok: false,
+        dispatched: true,
+        outcome: 'submission_uncertain',
+        transport_interrupted: true,
+        do_not_retry: true,
+        approval: guard.approval,
+        target_id: target.id || null,
+        error_code: classifyCdpError(clickErr),
+        error: `Transport interrupted during Submit dispatch (${errMsg}); submission outcome is uncertain and retry is blocked.`,
+      };
+    }
+
+    if (!isObj(clickRes) || !clickRes.ok) {
+      recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+        outcome: 'submission_uncertain',
+        doNotRetry: true,
+      }, { home });
+      return {
+        ok: false,
+        dispatched: true,
+        outcome: 'submission_uncertain',
+        do_not_retry: true,
+        approval: guard.approval,
+        target_id: target.id || null,
+        error: clickRes?.error || `Failed clicking "${selector}".`,
+      };
+    }
+
+    if (_failAfterDispatch === 'ws_disconnect') {
+      recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+        outcome: 'submission_uncertain',
+        doNotRetry: true,
+      }, { home });
+      return {
+        ok: false,
+        dispatched: true,
+        outcome: 'submission_uncertain',
+        transport_interrupted: true,
+        do_not_retry: true,
+        approval: guard.approval,
+        target_id: target.id || null,
+        error_code: 'target_closed',
+        error: 'Simulated WebSocket disconnect after Submit click; outcome uncertain, do not retry.',
+      };
+    }
+    if (_failAfterDispatch === 'timeout') {
+      recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+        outcome: 'submission_uncertain',
+        doNotRetry: true,
+      }, { home });
+      return {
+        ok: false,
+        dispatched: true,
+        outcome: 'submission_uncertain',
+        transport_interrupted: true,
+        do_not_retry: true,
+        approval: guard.approval,
+        target_id: target.id || null,
+        error_code: 'cdp_timeout',
+        error: 'Simulated timeout waiting for ATS confirmation after Submit click; do not retry.',
+      };
+    }
+
+    // Bounded confirmation polling loop (never re-clicks Submit on timeout/disconnect)
+    const pollStart = Date.now();
+    const maxMs = Math.max(200, Number(pollTimeoutMs) || 5000);
+    const stepMs = Math.max(50, Math.min(1000, Number(pollIntervalMs) || 200));
+    const urlBeforeNorm = normalizeApprovalUrl(inspected.url_before || target.url || '');
+    let lastSnap = null;
+    let lastReceiptEval = null;
+
+    while (true) {
+      await sleepImpl(stepMs);
+      let postSnap;
+      try {
+        postSnap = await evalInPage(
+          client,
+          buildPostSubmitReceiptSnapshotExpression(selector),
+          { timeoutMs: Math.min(timeoutMs, 4000) },
+        );
+      } catch (pollErr) {
+        const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+        // Transient execution context loss during live HTTP 303/form navigation on open WS -> keep polling within bound
+        if (/execution context was destroyed|cannot find context/i.test(msg) && !client.closed && (Date.now() - pollStart) < maxMs) {
+          continue;
+        }
+        recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+          outcome: 'submission_uncertain',
+          doNotRetry: true,
+        }, { home });
+        return {
+          ok: false,
+          dispatched: true,
+          outcome: 'submission_uncertain',
+          transport_interrupted: true,
+          do_not_retry: true,
+          approval: guard.approval,
+          target_id: target.id || null,
+          snapshot: lastSnap,
+          error_code: classifyCdpError(pollErr),
+          error: `Browser/WebSocket interrupted while waiting for confirmation (${msg}); retry blocked.`,
+        };
+      }
+
+      if (isObj(postSnap)) {
+        lastSnap = postSnap;
+        const rv = verifySubmissionReceipt(postSnap.text || '', {
+          modalClosed: Boolean(postSnap.modal_closed),
+          url: postSnap.url || '',
+          submitStillVisible: Boolean(postSnap.submit_still_visible),
+          validationErrors: Array.isArray(postSnap.validation_errors) ? postSnap.validation_errors : [],
+        });
+        lastReceiptEval = rv;
+
+        if (rv.confirmed === true) {
+          recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+            outcome: 'submitted_confirmed',
+            doNotRetry: true,
+          }, { home });
+          return {
+            ok: true,
+            dispatched: true,
+            outcome: 'submitted_confirmed',
+            do_not_retry: true,
+            approval: guard.approval,
+            target_id: target.id || null,
+            url_before: inspected.url_before,
+            url_after: postSnap.url || inspected.url_before,
+            snapshot: postSnap,
+            receipt_verification: rv,
+          };
+        }
+
+        if (rv.outcome_class === 'confirmed_failure') {
+          recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+            outcome: 'submission_failed',
+            doNotRetry: false,
+          }, { home });
+          return {
+            ok: false,
+            dispatched: true,
+            outcome: 'submission_failed',
+            do_not_retry: false,
+            approval: guard.approval,
+            target_id: target.id || null,
+            url_before: inspected.url_before,
+            url_after: postSnap.url || inspected.url_before,
+            snapshot: postSnap,
+            receipt_verification: rv,
+            error: rv.reason,
+          };
+        }
+
+        if (rv.outcome_class === 'verification_gate') {
+          recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+            outcome: 'submitted_unconfirmed',
+            doNotRetry: true,
+          }, { home });
+          return {
+            ok: false,
+            dispatched: true,
+            outcome: 'submitted_unconfirmed',
+            do_not_retry: true,
+            approval: guard.approval,
+            target_id: target.id || null,
+            url_before: inspected.url_before,
+            url_after: postSnap.url || inspected.url_before,
+            snapshot: postSnap,
+            receipt_verification: rv,
+            error: rv.reason,
+          };
+        }
+      }
+
+      if ((Date.now() - pollStart) >= maxMs) {
+        const navigatedAway = Boolean(lastSnap?.url && normalizeApprovalUrl(lastSnap.url) !== urlBeforeNorm && !lastSnap?.submit_still_visible);
+        const timeoutOutcome = navigatedAway ? 'submitted_unconfirmed' : 'submission_uncertain';
+        recordSubmitApprovalOutcome(root, guard.approval?.approval_id, {
+          outcome: timeoutOutcome,
+          doNotRetry: true,
+        }, { home });
+        return {
+          ok: false,
+          dispatched: true,
+          outcome: timeoutOutcome,
+          timed_out: !navigatedAway,
+          do_not_retry: true,
+          approval: guard.approval,
+          target_id: target.id || null,
+          url_before: inspected.url_before,
+          url_after: lastSnap?.url || inspected.url_before,
+          snapshot: lastSnap,
+          receipt_verification: lastReceiptEval,
+          error: navigatedAway
+            ? 'Application submitted and navigated away without authoritative confirmation evidence.'
+            : 'Timed out waiting for submission confirmation; outcome uncertain and further retries blocked.',
+        };
+      }
+    }
+  } finally {
+    await client.close().catch(() => {});
+  }
 }

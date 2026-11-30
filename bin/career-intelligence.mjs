@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { isObj, isWithinDir, refuseSymlink, writeAtomic, stripHtmlBlocks, stripMarkupTags } from './fs-safety.mjs';
+import { extractPdfText } from './resume-data.mjs';
 
 export const MIN_SAMPLE_SIZE = 5;
 
@@ -6566,9 +6567,29 @@ function verifyPreparationArtifactFile(filePath, resolvedRoot, home) {
     if (buf.subarray(0, 5).toString('utf8') !== '%PDF-') {
       errors.push(`${name}: invalid PDF header (does not start with %PDF-).`);
     }
-    if (buf.length > 200 * 1024) {
-      errors.push(`${name}: PDF size (${Math.round(buf.length / 1024)} KB) exceeds 200 KB limit.`);
+    const tail = buf.subarray(Math.max(0, buf.length - 2048)).toString('latin1');
+    if (!/%%EOF\b/.test(tail)) {
+      errors.push(`${name}: corrupted PDF structure (missing %%EOF marker).`);
     }
+    if (buf.length > 5 * 1024 * 1024) {
+      errors.push(`${name}: PDF size (${Math.round(buf.length / 1024)} KB) exceeds 5 MB ATS limit.`);
+    }
+    try {
+      const extRes = extractPdfText(buf, { maxInputBytes: 5 * 1024 * 1024 });
+      if (!extRes.ok || (extRes.char_count || 0) < 20) {
+        errors.push(`${name}: PDF text extraction produced insufficient readable text (${extRes.char_count || 0} chars).`);
+      }
+      if (/\{\{[A-Za-z0-9_]+\}\}/.test(extRes.text || '')) {
+        errors.push(`${name}: unresolved template placeholder(s) found inside PDF text.`);
+      }
+    } catch (pdfErr) {
+      errors.push(`${name}: ${pdfErr instanceof Error ? pdfErr.message : String(pdfErr)}`);
+    }
+    return { name, errors };
+  }
+
+  if (/^resume\.(?:html|htm|md)$/i.test(name)) {
+    errors.push(`${name}: HTML and Markdown resume deliverables are disallowed under the PDF-only contract.`);
     return { name, errors };
   }
 
@@ -6908,15 +6929,34 @@ export function prepareApplicationPackage(root, input, {
         artifactErrors.push(`"${normFolderRel}" must be a regular non-symlink directory.`);
       } else {
         const entries = fs.readdirSync(folderPath).sort();
+        const hasPdfInFolder = entries.some(e => /\.pdf$/i.test(e));
+        let prepManifest = null;
+        const prepManifestPath = path.join(folderPath, 'preparation-manifest.json');
+        if (fs.existsSync(prepManifestPath)) {
+          try {
+            refuseSymlink(prepManifestPath, resolvedRoot, home);
+            const parsedManifest = JSON.parse(fs.readFileSync(prepManifestPath, 'utf8'));
+            if (isObj(parsedManifest)) prepManifest = parsedManifest;
+          } catch { /* ignore */ }
+        }
         for (const entryName of entries) {
           if (!/\.(?:html|htm|doc|txt|md|pdf)$/i.test(entryName)) continue;
+          // Preserve pre-existing user-created resume.html / resume.md when not claimed by manifest and a PDF exists;
+          // exclude them from resume selection rather than deleting user files.
+          if (/^resume\.(?:html|htm|md)$/i.test(entryName) && hasPdfInFolder) {
+            const claimedByManifest = Boolean(
+              prepManifest?.artifacts?.resume_html?.endsWith(`/${entryName}`) ||
+              prepManifest?.artifacts?.resume_md?.endsWith(`/${entryName}`),
+            );
+            if (!claimedByManifest) continue;
+          }
           const fullFile = path.join(folderPath, entryName);
           const check = verifyPreparationArtifactFile(fullFile, resolvedRoot, home);
           verifiedFiles.push(entryName);
           if (check.errors.length > 0) {
             artifactErrors.push(...check.errors);
           }
-          if (/^resume\.html$/i.test(entryName) || /\.pdf$/i.test(entryName)) {
+          if (/\.pdf$/i.test(entryName)) {
             hasPrimaryResume = true;
           }
           if (/^tailoring-notes\.md$/i.test(entryName)) {
@@ -6924,7 +6964,7 @@ export function prepareApplicationPackage(root, input, {
           }
         }
         if (!hasPrimaryResume) {
-          missingRequired.push('missing primary resume deliverable (resume.html or *.pdf)');
+          missingRequired.push('missing primary PDF resume deliverable (*.pdf)');
         }
         if (!hasTailoringNotes) {
           missingRequired.push('missing tailoring-notes.md');

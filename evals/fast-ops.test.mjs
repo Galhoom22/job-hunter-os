@@ -772,7 +772,11 @@ test('10. Autopilot auto_submit is permanently disabled (removed), brief rejects
   }
 });
 
-test('11. ensureBaselineCvPdf generates, caches by cv.md SHA-256, and invalidates on cv.md edit', () => {
+const {
+  renderNativeAsciiPdfBuffer,
+} = await import(pathToFileURL(path.join(BIN_DIR, 'pdf-engine.mjs')).href);
+
+test('11. ensureBaselineCvPdf generates, caches by cv.md SHA-256, and invalidates on cv.md edit without persisting HTML', () => {
   const ws = makeTempWs();
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-baseline-home-'));
   try {
@@ -783,22 +787,25 @@ test('11. ensureBaselineCvPdf generates, caches by cv.md SHA-256, and invalidate
     assert.match(html, /Full-Stack Engineer/);
 
     let renderCount = 0;
-    const fakePdfRenderer = ({ pdfPath }) => {
+    const fakePdfRenderer = ({ draft, pdfPath }) => {
       renderCount++;
       fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
-      fs.writeFileSync(pdfPath, '%PDF-1.4\n' + '0'.repeat(200) + '\n%%EOF\n', 'utf8');
+      fs.writeFileSync(pdfPath, renderNativeAsciiPdfBuffer(draft));
     };
 
     const first = ensureBaselineCvPdf(ws, { home: fakeHome, renderPdfImpl: fakePdfRenderer });
     assert.equal(first.ok, true);
     assert.equal(first.cached, false);
+    assert.equal(first.html_path, null);
     assert.equal(renderCount, 1);
     assert.ok(first.pdf_path.endsWith(path.join('logs', 'resumes', '_baseline', 'baseline-cv.pdf')));
+    assert.equal(fs.existsSync(path.join(ws, 'logs', 'resumes', '_baseline', 'baseline-cv.html')), false, 'baseline-cv.html must never be persisted');
 
     // Second call hits cache without re-rendering PDF
     const second = ensureBaselineCvPdf(ws, { home: fakeHome, renderPdfImpl: fakePdfRenderer });
     assert.equal(second.ok, true);
     assert.equal(second.cached, true);
+    assert.equal(second.html_path, null);
     assert.equal(renderCount, 1);
     assert.equal(second.sha, first.sha);
 
@@ -809,6 +816,15 @@ test('11. ensureBaselineCvPdf generates, caches by cv.md SHA-256, and invalidate
     assert.equal(third.cached, false);
     assert.equal(renderCount, 2);
     assert.notEqual(third.sha, first.sha);
+
+    // Manually created user baseline-cv.html is preserved untouched and excluded from baseline PDF result
+    const manualBaselineHtml = '<!doctype html><html><body>User manual baseline HTML</body></html>';
+    const manualBaselineHtmlPath = path.join(ws, 'logs', 'resumes', '_baseline', 'baseline-cv.html');
+    fs.writeFileSync(manualBaselineHtmlPath, manualBaselineHtml, 'utf8');
+    const fourth = ensureBaselineCvPdf(ws, { home: fakeHome, force: true, renderPdfImpl: fakePdfRenderer });
+    assert.equal(fourth.ok, true);
+    assert.equal(fourth.html_path, null);
+    assert.equal(fs.readFileSync(manualBaselineHtmlPath, 'utf8'), manualBaselineHtml, 'User-created baseline-cv.html must never be deleted');
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });

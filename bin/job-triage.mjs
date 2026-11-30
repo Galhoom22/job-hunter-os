@@ -26,6 +26,10 @@ import {
   readPreparationPackage,
   applyUserReviewAndCorrections,
 } from './cv-tailor.mjs';
+import {
+  mapLegacyToUnifiedState,
+  readApplicationState,
+} from './application-state.mjs';
 
 export const TRIAGE_STORE_SCHEMA_VERSION = 1;
 export const TRIAGE_STORE_REL_PATH = 'logs/radar/triage-store.json';
@@ -870,7 +874,7 @@ function findMatchingLedgerRecord(triageItem, ownerRecords) {
   return null;
 }
 
-function resolveEffectiveJobView(item, ownerRecords) {
+function resolveEffectiveJobView(item, ownerRecords, { root = null, home = os.homedir() } = {}) {
   const linked = findMatchingLedgerRecord(item, ownerRecords);
   let effectiveState = item.triage_state || item.system_triage_state || 'new';
   let ledgerStatus = null;
@@ -902,10 +906,25 @@ function resolveEffectiveJobView(item, ownerRecords) {
   }
 
   const normalizedState = TRIAGE_STATE_SET.has(effectiveState) ? effectiveState : 'review_needed';
+  let appState = null;
+  if (root && resumeFolder) {
+    try {
+      const loadedState = readApplicationState(root, resumeFolder, { home });
+      if (loadedState.exists) appState = loadedState.state;
+    } catch { /* non-fatal read-only */ }
+  }
+  const unifiedState = mapLegacyToUnifiedState({
+    triageJob: {
+      triage_state: normalizedState,
+      preparation_state: item.preparation_state || null,
+    },
+    applicationState: appState,
+  });
   return {
     ...item,
     triage_state: normalizedState,
     triage_state_label: TRIAGE_STATE_LABELS[normalizedState] || normalizedState,
+    unified_state: unifiedState,
     linked_job_id: linkedJobId,
     linked_application_id: linkedAppId,
     ledger_status: ledgerStatus,
@@ -916,7 +935,7 @@ function resolveEffectiveJobView(item, ownerRecords) {
     preparation_attempts: Number(item.preparation_attempts) || 0,
     can_shortlist: normalizedState !== 'applied' && normalizedState !== 'shortlisted',
     can_reject: normalizedState !== 'applied' && normalizedState !== 'rejected',
-    can_prepare: normalizedState === 'shortlisted' || (normalizedState === 'preparing_application' && item.preparation_state === 'failed'),
+    can_prepare: normalizedState === 'shortlisted' || (normalizedState === 'preparing_application' && ['failed', 'resume_generation_failed', 'resume_validation_failed'].includes(item.preparation_state)),
     has_preparation_package: Boolean(resumeFolder && normalizedState !== 'new' && normalizedState !== 'matched' && normalizedState !== 'review_needed' && normalizedState !== 'rejected'),
     submission_authorized: false,
     auto_submit: false,
@@ -934,7 +953,7 @@ export function listTriageJobs(root, {
   const loaded = loadTriageStore(resolvedRoot, { home });
   const ownerRecords = loadOwnerLedgerRecordsReadOnly(resolvedRoot, { home });
 
-  const allReconciled = loaded.doc.items.map(it => resolveEffectiveJobView(it, ownerRecords));
+  const allReconciled = loaded.doc.items.map(it => resolveEffectiveJobView(it, ownerRecords, { root: resolvedRoot, home }));
 
   // Deterministic ranking: active user-shortlisted/preparing first, then non-mandatory-failure higher score,
   // while keeping mandatory-failure jobs clearly visible (never silently dropped).
@@ -1073,7 +1092,7 @@ export function setTriageDecision(root, {
   }
 
   saveTriageStore(resolvedRoot, items, { home, nowIso });
-  const updatedView = resolveEffectiveJobView(items[idx], ownerRecords);
+  const updatedView = resolveEffectiveJobView(items[idx], ownerRecords, { root: resolvedRoot, home });
   const refreshed = listTriageJobs(resolvedRoot, { home });
 
   return {
@@ -1091,7 +1110,7 @@ export function setTriageDecision(root, {
 export function startApplicationPreparation(root, {
   id,
   note = null,
-  generatePdf = false,
+  preferPdfEngine = 'auto',
   _failAfterArtifact = null,
 } = {}, {
   home = os.homedir(),
@@ -1192,7 +1211,7 @@ export function startApplicationPreparation(root, {
       linkedApplicationId: applicationId,
       triageId: job.id,
       folderRel: resumeFolder,
-      generatePdf,
+      preferPdfEngine,
       nowIso,
       home,
       ...(detectBrowserImpl ? { detectBrowserImpl } : {}),
@@ -1201,6 +1220,9 @@ export function startApplicationPreparation(root, {
     });
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    const failState = errMsg.startsWith('resume_validation_failed:')
+      ? 'resume_validation_failed'
+      : (errMsg.startsWith('resume_generation_failed:') ? 'resume_generation_failed' : 'failed');
     items[idx] = {
       ...items[idx],
       user_decision: 'shortlisted',
@@ -1209,7 +1231,7 @@ export function startApplicationPreparation(root, {
       linked_job_id: appRecord.job_id,
       linked_application_id: applicationId,
       preparation_started_at: items[idx].preparation_started_at || nowIso,
-      preparation_state: 'failed',
+      preparation_state: failState,
       cv_review_status: 'pending_user_review',
       preparation_error: errMsg,
       preparation_attempts: (Number(items[idx].preparation_attempts) || 0) + 1,
@@ -1236,7 +1258,7 @@ export function startApplicationPreparation(root, {
   saveTriageStore(resolvedRoot, items, { home, nowIso });
 
   const freshOwnerRecords = loadOwnerLedgerRecordsReadOnly(resolvedRoot, { home });
-  const updatedView = resolveEffectiveJobView(items[idx], freshOwnerRecords);
+  const updatedView = resolveEffectiveJobView(items[idx], freshOwnerRecords, { root: resolvedRoot, home });
 
   return {
     ok: true,
@@ -1304,7 +1326,7 @@ export function reviewAndCorrectTriagePreparation(root, {
   removedSkills = [],
   reviewNote = null,
   markReviewed = false,
-  generatePdf = false,
+  preferPdfEngine = 'auto',
 } = {}, {
   home = os.homedir(),
   nowIso = new Date().toISOString(),
@@ -1321,7 +1343,7 @@ export function reviewAndCorrectTriagePreparation(root, {
   if (idx < 0) {
     throw new Error(`triage_job_not_found: No discovered job found with id "${targetId}".`);
   }
-  const job = resolveEffectiveJobView(loaded.doc.items[idx], ownerRecords);
+  const job = resolveEffectiveJobView(loaded.doc.items[idx], ownerRecords, { root: resolvedRoot, home });
   if (job.triage_state === 'applied') {
     throw new Error(`already_applied: Job "${targetId}" is already applied; refusing to modify preparation package.`);
   }
@@ -1355,7 +1377,7 @@ export function reviewAndCorrectTriagePreparation(root, {
     corrections,
     markReviewed: Boolean(markReviewed),
     syncCareerPrepare: Boolean(markReviewed),
-    generatePdf: Boolean(generatePdf),
+    preferPdfEngine,
     nowIso,
     home,
     ...(detectBrowserImpl ? { detectBrowserImpl } : {}),
@@ -1373,7 +1395,7 @@ export function reviewAndCorrectTriagePreparation(root, {
   saveTriageStore(resolvedRoot, items, { home, nowIso });
 
   const freshOwnerRecords = loadOwnerLedgerRecordsReadOnly(resolvedRoot, { home });
-  const updatedView = resolveEffectiveJobView(items[idx], freshOwnerRecords);
+  const updatedView = resolveEffectiveJobView(items[idx], freshOwnerRecords, { root: resolvedRoot, home });
 
   return {
     ok: true,
@@ -1386,7 +1408,8 @@ export function reviewAndCorrectTriagePreparation(root, {
     package: {
       folder_rel: pkg.folder_rel,
       manifest: pkg.manifest,
-      resume_md: pkg.resume_md,
+      resume_preview_text: pkg.resume_preview_text,
+      extracted_pdf_text: pkg.extracted_pdf_text,
       change_report: pkg.change_report,
       missing_info_checklist: pkg.missing_info_checklist,
       provenance_categories: pkg.provenance_categories,
@@ -1470,9 +1493,9 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
         '  veycraft triage shortlist <job-triage-id> [--note "<text>"] [--json]',
         '  veycraft triage reject <job-triage-id> [--note "<text>"] [--json]',
         '  veycraft triage reset <job-triage-id> [--json]',
-        '  veycraft triage prepare <job-triage-id> [--pdf] [--note "<text>"] [--json]',
+        '  veycraft triage prepare <job-triage-id> [--note "<text>"] [--json]',
         '  veycraft triage package <job-triage-id> [--json]',
-        '  veycraft triage review <job-triage-id> [--summary "<text>"] [--confirm-fact "<fact>"] [--remove-skill "<skill>"] [--note "<text>"] [--mark-reviewed] [--pdf] [--json]',
+        '  veycraft triage review <job-triage-id> [--summary "<text>"] [--confirm-fact "<fact>"] [--remove-skill "<skill>"] [--note "<text>"] [--mark-reviewed] [--json]',
         '',
         'Unified Discovery, Triage & Tailored Preparation CLI: persists user decisions across rescans, generates job-specific CV packages without touching the original CV, and never authorizes automatic submission.',
       ],
@@ -1535,7 +1558,7 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
 
   if (sub === 'prepare') {
     const id = pos[1];
-    const res = startApplicationPreparation(root, { id, note, generatePdf }, { home });
+    const res = startApplicationPreparation(root, { id, note }, { home });
     return {
       json,
       exitCode: 0,
@@ -1543,7 +1566,7 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
       lines: [
         `Tailored preparation package generated for ${res.job.id} -> linked application ${res.application.job_id} (${res.application.application_id})`,
         `Folder: ${res.package.folder_rel} (state: ${res.package.preparation_state}, attempt: ${res.package.attempt_count}${res.package.resumed_from_interruption ? ', resumed after interruption' : ''})`,
-        `Artifacts: resume.md, resume.html, change-report.md, missing-info-checklist.md, match-report.json, preparation-manifest.json${res.package.pdf.generated ? ', resume.pdf' : ''}`,
+        `Artifacts: resume.pdf (${res.package.pdf.bytes} bytes, ${res.package.pdf.page_count} page(s)), tailoring-notes.md, change-report.md, missing-info-checklist.md, match-report.json, preparation-manifest.json`,
         `Changes: ${res.package.change_report.changes_count} · Missing/Confirmation Items: ${res.package.missing_info_checklist.items.length}`,
         `Next (review/confirm): ${res.next_steps.review_command}`,
         `Policy: ${res.next_steps.approval_policy}`,
@@ -1581,7 +1604,6 @@ export function runJobTriageCli(root, rawArgs = [], { home = os.homedir() } = {}
       removedSkills,
       reviewNote: note,
       markReviewed,
-      generatePdf,
     }, { home });
     return {
       json,
