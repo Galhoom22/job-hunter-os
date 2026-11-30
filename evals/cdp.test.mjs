@@ -998,7 +998,7 @@ test('12. cdp upload --trigger and button auto-fallback intercept Page.fileChoos
 
     MockWebSocket.handler = (sock, req) => {
       recordedMethods.push(req.method);
-      if (req.method === 'Page.enable' || req.method === 'DOM.enable' || req.method === 'Runtime.enable') {
+      if (req.method === 'Page.enable' || req.method === 'DOM.enable' || req.method === 'Runtime.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
