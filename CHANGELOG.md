@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-11-30 — Cross-Platform CI & Headless Chrome Reliability Patch
+
+### Fixed
+- **CDP Target Activation & Post-Submit Confirmation Stability (`bin/cdp-ops.mjs`, `evals/cdp.test.mjs`):**
+  - Activated the target tab (`Page.bringToFront`) before coordinate inspection and fallback clicks in `clickCdpSelector`, added bounded post-submit snapshot retries across transient execution-context destruction, and aligned `MockWebSocket` handlers with `Fetch.enable`/`Fetch.disable`/`Page.bringToFront` for deterministic Node 22 execution.
+- **Headless Chrome PDF Engine on Windows & Isolated Environments (`bin/pdf-engine.mjs`, `evals/cv-tailor.test.mjs`):**
+  - Guarded `DevToolsActivePort` polling against transient Windows `EBUSY` file locks, restored the real OS home directory in the headless Chrome subprocess environment (while keeping `--user-data-dir` isolated) to prevent Windows DPAPI/COM sandbox stalls when `HOME`/`USERPROFILE` is redirected, added Windows `taskkill /F /T` cleanup, and serialized the CDP PDF test with `withChromeTestLock`.
+- **Isolated Workspace Journey Test Resolution (`evals/application-state.test.mjs`, `evals/submission-engine.test.mjs`):**
+  - Resolved `BIN_DIR` and `REPO_ROOT` via `process.env.JHO_CLI_PATH` (matching the rest of the test suite) so `veycraft eval --journeys` runs cleanly inside isolated `veycraft init` project directories across Ubuntu, macOS, and Windows.
+
 ## [3.1.0] - 2026-11-30 — End-to-End Application Pipeline Reliability, PDF-Only Engine & Guarded Idempotent Submission (Phases 1–4)
 
 ### Added & Improved
