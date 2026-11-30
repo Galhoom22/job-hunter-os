@@ -1,339 +1,337 @@
 <div dir="rtl" align="right">
 
+<div align="center">
+
 # Veycraft
 
-**أداة CLI بصفر تبعيات، خادم MCP أصيل، و56 مهارة ذكاء اصطناعي (43 مهارة أساسية + 13 دليل منصات) للبحث عن الوظائف، العمل الحر العالمي، وإدارة مستودعات GitHub بدون `git clone` — داخل محرّر البرمجة الذي تستخدمه بالفعل.**
-
-تُخفّض استهلاك التوكنز للمتصفح والسياق بنسبة **85%–95%** عبر المسار المحلي السريع بصفر توكنز (`brief`، `feed-scan`، مستخلص DOM الآمن، والتعبئة الفردية `batch-fill`) مع فرض **صفر خبرات مختلقة** و**بوابات موافقة بشرية صارمة (`APPROVE`)**.
+**أداة CLI محلية بصفر تبعيات وإطار عمل يضم 56 مهارة لوكلاء الذكاء الاصطناعي — تؤتمت تجهيز طلبات التوظيف بأمان داخل Chrome الحقيقي وتتوقف عند موافقة بشرية صريحة واحدة لكل طلب قبل أي إرسال نهائي.**
 
 [![npm version](https://img.shields.io/npm/v/veycraft?color=cb3837&logo=npm)](https://www.npmjs.com/package/veycraft)
-[![npm downloads](https://img.shields.io/npm/dm/veycraft?color=0969da)](https://www.npmjs.com/package/veycraft)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0_runtime_%2F_0_dev-2ea44f)](package.json)
-[![CI](https://github.com/redasalem/veycraft/actions/workflows/validate-repo.yml/badge.svg)](https://github.com/redasalem/veycraft/actions/workflows/validate-repo.yml)
-[![CodeQL](https://img.shields.io/badge/CodeQL-0_Open_Alerts-2ea44f)](https://github.com/redasalem/veycraft/security/code-scanning)
-[![56 Skills](https://img.shields.io/badge/Skills-56_Markdown_Skills-167d60)](skills/REGISTRY.md)
-[![8 MCP Tools](https://img.shields.io/badge/MCP-8_Read--Only_Tools-7c3aed)](mcp/README.md)
-[![MIT License](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
-[![Veycraft MCP server](https://glama.ai/mcp/servers/redasalem/veycraft/badges/score.svg)](https://glama.ai/mcp/servers/redasalem/veycraft)
+[![CI](https://github.com/redasalem/veycraft/actions/workflows/validate-repo.yml/badge.svg?branch=main)](https://github.com/redasalem/veycraft/actions/workflows/validate-repo.yml)
+[![Release v3.1.1](https://img.shields.io/badge/release-v3.1.1-0969da)](https://github.com/redasalem/veycraft/releases/tag/v3.1.1)
+[![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=node.js&logoColor=white)](package.json)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0_runtime_%2F_0_dev-2ea44f)](package.json)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**[الحزمة على npm ↗](https://www.npmjs.com/package/veycraft)** · **[معاينة تفاعلية ↗](https://redasalem.github.io/veycraft/)** · **[التشغيل في 60 ثانية](#التشغيل-في-60-ثانية)** · **[المسارات](#3-مسارات-عمل-واقعية-للمطورين)** · **[ملخص الأوامر](#ملخص-أوامر-cli-والمسارات)** · **[الإعداد والمتصفح](#الإعداد-ومتطلبات-المتصفح)** · **[الأمان والقيود](#ضمانات-الأمان-والخصوصية)** · **[حل المشكلات والمساهمة](#حل-المشكلات-والمساهمة)** · **[English](README.md)**
+**اللغة:** **العربية (RTL)** · **[English](README.md)**
 
-> *(سابقًا `job-hunter-os` — تحويلات GitHub، ومجلدات `~/.job-hunter-os` القديمة، وأوامر `job-hunter` و`job-hunter-os` ما زالت مدعومة بالكامل.)*
+[البدء السريع](#البدء-السريع) · [البنية ومسار العمل](#البنية-ومسار-العمل) · [القدرات الأساسية](#القدرات-الأساسية) · [نموذج الأمان](#نموذج-الأمان) · [التوافق والقيود](#التوافق-والقيود) · [الوثائق والروابط](#الوثائق-والروابط)
 
-![عرض طرفية متحرك لأداة Veycraft v3.0.0: فحص doctor وتوجيه route وبوابة الأمان pre-submit](assets/demo.svg)
+</div>
+
+يعالج Veycraft أكبر مشكلتين في أدوات التقديم بالذكاء الاصطناعي: **اختلاق الخبرات والمهارات في السيرة الذاتية**، و**الإرسال التلقائي غير المعتمد**. مبني بالكامل على Node.js القياسي (`0` تبعيات تشغيل / `0` تبعيات تطوير)، فينفّذ محليًا استخراج السيرة الذاتية، والمطابقة، وتوليد ملفات PDF موثّقة، وتعبئة النماذج عبر Chrome CDP على `127.0.0.1`، والتحقق الحي من DOM — ثم يتوقف عند شاشة مراجعة موحّدة واحدة لطلب موافقتك الصريحة على كل وظيفة قبل الإرسال.
+
+<div dir="ltr" align="left">
+
+```bash
+npm install -g veycraft && veycraft init
+```
+
+</div>
+
+<p align="center">
+  <img src="assets/veycraft-demo.gif" alt="عرض طرفية متحرك لـ Veycraft v3.1.1: التشغيل، تخصيص والتحقق من PDF، الرفع عبر Chrome CDP، القراءة الحية للـ DOM، المراجعة الموحّدة، بوابة الموافقة البشرية، والتوقف الآمن تحت dry_run: true" width="100%" />
+</p>
+
+> *سُجّل هذا العرض من تنفيذ حقيقي لأوامر Veycraft `v3.1.1` أمام خادم ATS محلي تجريبي على `127.0.0.1` داخل Chrome ببيانات افتراضية بالكامل (`dry_run: true`، `approve_before_submit`، `0` إرسالات خارجية).*
+> *(سابقًا `job-hunter-os` — تحويلات GitHub، ومجلدات `~/.job-hunter-os` القديمة، وأوامر `job-hunter` و`job-hunter-os` ما زالت مدعومة.)*
 
 ---
 
-## التشغيل في 60 ثانية
+## ماذا يفعل Veycraft؟
 
-**المتطلبات:** **Node.js `>= 22.0.0`** (Windows وmacOS وLinux · `0` تبعيات تشغيل / `0` تبعيات تطوير · `WebSocket` مدمج لمحرك CDP الأصيل). وجود Chrome أو Chromium أو Edge محليًا اختياري (لتوليد PDF والتعبئة الإرشادية عبر CDP على `127.0.0.1`)؛ وPlaywright وNotion MCP اختياريان تمامًا.
+يفصل Veycraft بوضوح بين التجهيز المحلي الآمن والإرسال النهائي عبر مسار حتمي واحد:
+
+**اكتشاف الوظائف والفرز** ← **تخصيص PDF موثّق** ← **فتح الصفحة عبر Chrome CDP** ← **رفع الـ PDF والتحقق منه** ← **تعبئة الحقول المؤكدة** ← **القراءة الحية للـ DOM** ← **المراجعة الموحّدة** ← **الموافقة البشرية الصريحة** ← **إرسال محلي محكوم لمحاولة واحدة** ← **توثيق الإيصال والمتابعة المحلية**
+
+| المرحلة | ما يؤتمته Veycraft محليًا | ما يتطلب تدخل المستخدم |
+|---|---|---|
+| **استخراج السيرة والفرز** | يستخرج PDF/DOCX/MD/TXT/HTML إلى `context/resume-data.json`، ويمسح خلاصات RSS/Atom/JSON (`feed-scan`)، ويزيل التكرار ويحسب درجة التوافق حتميًا. | تأكيد الحقائق المستخرجة (`owner_verified: true`)، واختيار الوظائف (`shortlist`/`reject`)، ومراجعة المسودات المخصصة. |
+| **توليد والتحقق من PDF** | يولّد ملف `resume.pdf` مخصصًا لكل وظيفة من الحقائق المؤكدة فقط مع التحقق من التنسيق والنص والروابط وبصمة SHA-256 دون تعديل سيرتك الأصلية. | اعتماد الصياغة المخصصة أو طلب تعديلات عند الحاجة. |
+| **تعبئة المتصفح والقراءة الحية** | يفتح نموذج التقديم داخل ملف تعريف Chrome معزول (`127.0.0.1`)، ويرفع `resume.pdf`، ويملأ الحقول المؤكدة، ويترك الحقول المجهولة وكلمات المرور وحقول الفخ (honeypots) فارغة، ويتحقق بقراءة حية من DOM. | الإجابة عن الأسئلة الإلزامية غير المتوفرة محليًا (تُجمع مرة واحدة في طلب موحّد)، وتسجيل الدخول الخاص عند بوابات الدخول أو CAPTCHA/MFA. |
+| **المراجعة والإرسال** | يعرض مراجعة موحّدة واحدة مرتبطة ببصمة `form_state_sha256` و`payload_sha256`، ويتحقق من 13 شرطًا مسبقًا، ويمنع المحاولات المحلية المكررة. | تفويض بشري صريح لمرة واحدة لكل طلب (`veycraft cdp approve-submit` ← `veycraft submit`، أو النقر اليدوي في Chrome) وتعديل `dry_run: false` عند الجاهزية للتشغيل الفعلي. |
+| **الإيصالات والمتابعات** | يصنّف أدلة التأكيد الظاهرة على الصفحة، ويحفظ إيصالات محلية منقّحة، ويزامن السجل والفرز والواجهة، ويتتبع مواعيد المتابعة محليًا. | تأكيد الإيصالات التي تصل عبر البريد الإلكتروني فقط أو داخل إطارات خارجية، وإرسال أي رسائل متابعة خارجية بنفسك. |
+
+---
+
+## القدرات الأساسية
+
+### توليد ملفات PDF والتحقق منها
+- **مخرجات PDF فقط (`bin/pdf-engine.mjs`, `bin/cv-tailor.mjs`):** يولّد السير الذاتية المخصصة والنسخة الأساسية كملفات PDF موثّقة عبر Chrome CDP `Page.printToPDF` (`Page.setDocumentContent` في الذاكرة مع دعم كامل لـ Unicode والعربية RTL)، مع محرك WinAnsi احتياطي يرفض التوليد بأمان بدلاً من إنتاج أحرف معطوبة عند غياب Chrome.
+- **فحص البنية والمصداقية:** يتحقق من ترويسة `%PDF-`/`%%EOF`، وأبعاد الصفحات، واستخراج النص، والروابط، وبصمة SHA-256، وخلو الملف من العناصر النائبة أو المهارات المختلقة؛ ولا يعدّل السيرة الأصلية ولا يرفع ملفات `resume.html`/`resume.md` اليدوية.
+
+### إدارة جلسات Chrome و CDP
+- **محرك CDP محلي بصفر تبعيات (`bin/cdp-ops.mjs`):** يتصل حصريًا بالعنوان المحلي `127.0.0.1` عبر WebSocket المدمج في Node.js وملف تعريف معزول في `workspace/.chrome-profile/`.
+- **تثبيت التبويب والتعامل مع العوائق:** يربط الأوامر بمعرّف `targetId` القياسي، ويحافظ على التبويب النشط عبر التحويلات، ويعيد الاتصال بشكل محدود دون تبديل التبويبات خفية، ويفحص التحويلات ضد SSRF عبر اعتراض `Fetch`، ويتوقف بأمان أمام CAPTCHA وMFA وبوابات الدخول والإطارات الخارجية.
+
+### رفع الملفات والتحقق من الإرفاق
+- **قاعدة الرفع أولاً:** يرفع ملف `resume.pdf` المعتمد عبر `DOM.setFileInputFiles` / `Page.fileChooserOpened` قبل ملء الحقول النصية.
+- **نطاق تحقق صادق:** يميّز بين `browser_input_file_selected` (اختيار الملف في حقل الإدخال) و`visible_attachment_confirmed` (ظهور اسم الملف أو شارة الإرفاق على الصفحة)، ويبقي `server_receipt_verified: false` حتى لا يُخلط بين رفع الملف وتأكيد إرسال الطلب.
+
+### تعبئة النماذج والقراءة الحية للـ DOM
+- **تعبئة مبنية على الحقائق المؤكدة (`bin/guided-fill.mjs`, `veycraft assist`):** يملأ الحقول المدعومة فقط من ملفات `context/` المؤكدة، ويترك الأسئلة المجهولة وكلمات المرور وحقول الـ honeypot فارغة، ويتحقق بقراءة حية لكل حقل (`read_back_stale` عند أي تغير لاحق).
+- **تعبئة موحّدة منخفضة الاستهلاك:** يستخلص بنية النموذج محليًا (`browser-script distill-form`) ويملأ الحقول في جلسة WebSocket واحدة (`cdp fill-many --stdin` حتى لا تمر البيانات الشخصية في معاملات `argv`).
+
+### المراجعة الموحّدة والموافقات المرتبطة بالطلب
+- **آلة حالة موحّدة من 17 حالة (`bin/application-state.mjs`):** تفرض انتقالات صارمة من `discovered` حتى `resume_ready` و`upload_verified` و`fields_filling` و`ready_for_approval` و`approved_for_submission`.
+- **مراجعة واحدة دون تسرّب موافقات:** تجمع الأسئلة الإلزامية الناقصة في طلب معلومات موحّد واحد، وتعرض مراجعة ما قبل الإرسال مرتبطة ببصمة `resume.pdf` و`form_state_sha256` و`payload_sha256`، وتميّز بين التعديلات فقط (`Case A`) والتفويض الصريح لطلب واحد (`Case B`). أي تعديل يلغي الموافقات السابقة فورًا.
+
+### ضمانات الإرسال وتوثيق الإيصالات
+- **إرسال محلي محكوم لمحاولة واحدة (`bin/submission-engine.mjs`, `veycraft submit`):** يتحقق من 13 شرطًا مسبقًا (الحالة، رمز غير مستهلك، تطابق `job_id` والرابط والنطاق و`targetId` وبصمة PDF واكتمال الحقول والقراءة الحية وبصمة الحمولة و`dry_run`)، ويستحوذ على قفل حصري `.submit.lock`، ويستهلك الرمز ذرّيًا من `submit-approvals.json`، وينفّذ نقرة إرسال واحدة كحد أقصى مع متابعة محكومة للتأكيد.
+- **تصنيف صادق للنتائج والاستعادة (`bin/post-submit.mjs`, `veycraft receipt`):** يصنّف النتيجة بدقة إلى `submitted_confirmed` أو `submitted_unconfirmed` أو `submission_failed` أو `submission_uncertain` (اختفاء زر الإرسال أو كلمة عامة لا يُعدّ تأكيدًا)، ويحفظ إيصالات منقّحة (`receipt-attempt-*.json`)، ويحظر إعادة المحاولة التلقائية (`do_not_retry: true`) في الحالات الغامضة، مع دعم الاستعادة عبر `veycraft submit recover` و`veycraft receipt recover`.
+
+### المتابعة المحلية وأدوات المنظومة
+- **تتبع المتابعات محليًا (`veycraft followup`):** يدير حالات المتابعة (`scheduled`, `due`, `completed`, `postponed`, `not_needed`) بناءً على `follow_up_days` أو تاريخ يحدده المستخدم فقط — بدون خدمة خلفية وبدون إرسال رسائل تلقائية.
+- **لوحة تحكم محلية وخادم MCP أصيل:** يضم واجهة ويب محلية على `127.0.0.1` (`veycraft ui`)، وخادم MCP للقراءة فقط بـ 8 أدوات عبر `stdio` (`veycraft mcp`)، و56 مهارة Markdown تشمل تخصيص السيرة وتحسين LinkedIn وبناء البورتفوليو والعمل الحر وإدارة GitHub بدون استنساخ ([`docs/SKILL_CATALOG.md`](docs/SKILL_CATALOG.md)).
+
+---
+
+## البدء السريع
+
+### المتطلبات
+- **Node.js `>= 22.0.0`** (Windows وmacOS وLinux؛ WebSocket مدمج؛ `0` تبعيات npm).
+- **اختياري:** متصفح Chrome أو Chromium أو Edge محلي (لتوليد PDF عبر CDP والمساعدة في المتصفح على `127.0.0.1`). وPlaywright MCP وNotion MCP اختياريان تمامًا.
+
+### 1. التثبيت والتهيئة
 
 <div dir="ltr" align="left">
 
 ```bash
-# 1. تهيئة مساحة العمل وربط محرّر الذكاء الاصطناعي بأمان دون حذف إعداداتك
-npx veycraft init
+# تثبيت عالمي من npm (أو التشغيل مباشرة عبر npx دون تثبيت)
+npm install -g veycraft
 
-# 2. معالج الإعداد في 60 ثانية (ينشئ ملخص context/brief.json خالٍ من PII بأقل من 400 توكن)
-npx veycraft onboard
+# تهيئة مساحة العمل وربط محرّرات الذكاء الاصطناعي المكتشفة دون حذف إعداداتك
+veycraft init
 
-# 3. استخراج سيرتك الذاتية محليًا إلى resume-data.json (owner_verified: false حتى تؤكدها)
-npx veycraft resume extract ./path/to/your-cv.pdf --write
-
-# 4. مسح خلاصات الوظائف والفريلانس (RSS/JSON) محليًا بصفر توكنز للـ LLM
-npx veycraft feed-scan --all
+# تشغيل معالج الإعداد في 60 ثانية وفحص الجاهزية (للقراءة فقط)
+veycraft onboard
+veycraft doctor
 ```
 
 </div>
 
-مثال عملي لمسار التقديم المحلي المتكامل (كل إرسال نهائي يتطلب موافقة بشرية صريحة):
+لعرض جميع الأوامر المدعومة في أي وقت:
 
 <div dir="ltr" align="left">
 
 ```bash
-npx veycraft triage list                                   # استعراض الوظائف المقيّمة بعد إزالة التكرار
-npx veycraft triage shortlist <triage-id>                  # اختيار وظيفة للقائمة المختصرة
-npx veycraft triage prepare <triage-id> --pdf              # توليد حزمة CV مخصصة موثّقة بالحقائق
-npx veycraft triage review <triage-id> --mark-reviewed     # مراجعة السيرة المخصصة قبل تعبئة المتصفح
-npx veycraft assist <triage-id>                            # تعبئة الحقول المؤكدة والتوقف عند المراجعة الحية
-# راجع الحقول في Chrome، ثم اضغط Submit يدويًا أو أصدر رمز موافقة لمرة واحدة لهذا الطلب:
-npx veycraft cdp approve-submit --job-id <id> --company "<company>" --url "<url>" --selector "<sel>"
-npx veycraft receipt capture <triage-id> --user-submitted  # توثيق الإيصال ومزامنة السجل والفرز والواجهة
-npx veycraft followup list                                 # متابعة المواعيد محليًا (بدون إرسال تلقائي)
+veycraft --help
 ```
 
 </div>
 
-لتشغيل لوحة التحكم المحلية (`127.0.0.1`) أو ربط خادم MCP الأصيل ذي الـ 8 أدوات بأمر واحد:
+### 2. أقصر مسار آمن للتشغيل الأول
+
+يعمل كل شيء محليًا مع `dry_run: true` افتراضيًا — يمكنك تجربة المسار بالكامل بأمان دون إرسال أي طلب خارجي:
 
 <div dir="ltr" align="left">
 
 ```bash
-npx veycraft ui                          # لوحة تحكم محلية على 127.0.0.1 (الملخص، الفرز، مراجعة ما قبل الإرسال، الإيصالات، المتابعات، 56 مهارة)
-npx veycraft sync-mcp --with-veycraft    # ربط خادم Veycraft MCP مع نسخ احتياطية .veycraft.bak تلقائيًا
+# 1. استخراج سيرتك الذاتية محليًا (تبقى owner_verified: false حتى تؤكدها)
+veycraft resume extract ./path/to/your-cv.pdf --write
+
+# 2. مسح خلاصات RSS/Atom/JSON بصفر توكنز للـ LLM
+veycraft feed-scan --all
+
+# 3. استعراض الوظائف بعد إزالة التكرار واختيار وظيفة للقائمة المختصرة
+veycraft triage list
+veycraft triage shortlist <triage-id>
+
+# 4. توليد ومراجعة حزمة PDF مخصصة وموثّقة بالحقائق
+veycraft triage prepare <triage-id>
+veycraft triage review <triage-id> --mark-reviewed
+
+# 5. تعبئة الحقول المؤكدة في Chrome CDP والتوقف عند شاشة المراجعة الموحّدة
+veycraft assist <triage-id> --auto-prepare
+
+# 6. راجع النموذج في Chrome. عند الجاهزية للإرسال الفعلي (بعد ضبط dry_run: false):
+#    اضغط Submit يدويًا في Chrome، أو أصدر رمز موافقة لمرة واحدة ونفّذ submit:
+veycraft cdp approve-submit --job-id <job-id> --company "<company>" --url "<url>" --selector "<selector>"
+veycraft submit <triage-id> --approval-token <token> --selector "<selector>"
+
+# 7. التقاط دليل التأكيد بعد الإرسال ومتابعة المواعيد محليًا
+veycraft receipt capture <triage-id> --user-submitted
+veycraft followup list
 ```
 
 </div>
 
-| المسار السريع لـ CLI بصفر توكنز (`brief` · `feed-scan` · `batch-fill` · `eval`) | لوحة التحكم المحلية (`127.0.0.1` · 0 طلبات خارجية) |
-|---|---|
-| ![عرض متحرك للمسار السريع في Veycraft CLI](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/cli-fast-path.gif) | ![عرض متحرك للواجهة المحلية Veycraft Web UI](https://raw.githubusercontent.com/redasalem/veycraft/main/assets/ui-dashboard.gif) |
+لتشغيل لوحة التحكم المحلية على `127.0.0.1` أو تسجيل خادم MCP للقراءة فقط:
+
+<div dir="ltr" align="left">
+
+```bash
+veycraft ui                          # لوحة تحكم محلية على 127.0.0.1 (0 طلبات خارجية)
+veycraft sync-mcp --with-veycraft    # تسجيل خادم Veycraft MCP مع نسخ احتياطية .veycraft.bak
+```
+
+</div>
 
 <details>
-<summary>خيارات التثبيت البديلة (تثبيت عالمي، GitHub، الاستنساخ المصدري، ومسارات البيانات)</summary>
+<summary>طرق تثبيت بديلة (npx، التثبيت العالمي، الاستنساخ من المصدر، وسكربتات التثبيت)</summary>
 
 <div dir="ltr" align="left">
 
 ```bash
-# تثبيت عالمي من npm
+# التشغيل المباشر عبر npx
+npx veycraft@latest init && npx veycraft@latest doctor
+
+# مساحة عمل عالمية (~/.veycraft على macOS/Linux أو %USERPROFILE%\.veycraft على Windows)
 npm install -g veycraft
-veycraft init --global && veycraft doctor --global
+veycraft init --global --ide all
+veycraft doctor --global
 
-# أحدث نسخة من فرع main على GitHub
-npx --yes github:redasalem/veycraft doctor
-
-# تشغيل مباشر من المصدر (بدون خطوة build)
+# الاستنساخ من المصدر (بدون خطوة build)
 git clone https://github.com/redasalem/veycraft.git && cd veycraft
 node bin/cli.mjs doctor
 ```
 
 </div>
 
-سكربتات التثبيت القابلة للفحص (`--dry-run` / `--uninstall`): [`scripts/install.sh`](scripts/install.sh) (macOS/Linux) و[`scripts/install.ps1`](scripts/install.ps1) (Windows PowerShell).
-
-| البيئة | المسار الافتراضي لبيانات المستخدم (محفوظة عند التحديث) |
-|---|---|
-| **Windows (PowerShell / CMD)** | `%USERPROFILE%\.veycraft` (يحتفظ بـ `%USERPROFILE%\.job-hunter-os`) |
-| **macOS** | `~/.veycraft` (يحتفظ بـ `~/.job-hunter-os`) |
-| **Linux** | `~/.veycraft` أو `$XDG_DATA_HOME/veycraft` |
-| **مسار مخصص / الوضع المحلي** | `VEYCRAFT_HOME=/custom/path` أو المجلد الحالي عبر `veycraft init` |
+سكربتات تثبيت قابلة للفحص (`--dry-run` / `--uninstall`): [`scripts/install.sh`](scripts/install.sh) (macOS/Linux) و[`scripts/install.ps1`](scripts/install.ps1) (Windows PowerShell). الأسماء البديلة القديمة `job-hunter` و`job-hunter-os` تعمل بنفس الكفاءة.
 
 </details>
 
 ---
 
-## كيف يعمل
+## البنية ومسار العمل
 
-ينفّذ Veycraft عمليات القراءة ومنع التكرار وتحليل الخلاصات المحمي ضد SSRF واستخراج DOM محليًا بـ Node.js الصافي حتى يستهلك نموذج الذكاء الاصطناعي التوكنز **في التقييم والتفصيل والكتابة الموثّقة فقط**:
+يفرض Veycraft فصلاً صارمًا بين التجهيز المؤتمت وبوابة التفويض البشري المستقلة لكل طلب:
 
 <div dir="ltr" align="left">
 
 ```mermaid
-flowchart LR
-    L0["Layer 0 · Zero-Token CLI<br/>veycraft brief (&lt;400 tok)<br/>veycraft feed-scan --all"] --> L1["Layer 1 · Safe DOM Distiller<br/>browser-script distill-feed / distill-form<br/>(&lt;600 tok · honeypot + CAPTCHA guard)"]
-    L1 --> L2["Layer 2 · Any AI Agent<br/>Scores, tailors &amp; drafts from verified facts<br/>(0 hallucinations · True Gaps isolated)"]
-    L2 --> L3["Layer 3 · Single-Shot Fill + Gate<br/>browser-script batch-fill (never submits)<br/>Live Read-Back → Human APPROVE Gate"]
+flowchart TD
+    A["1. Discover, Match & Triage<br/>feed-scan / match / triage"] --> B["2. Tailor & Validate PDF<br/>triage prepare (PDF-only + SHA-256)"]
+    B --> C["3. Open Page & Upload PDF<br/>Chrome CDP 127.0.0.1 · upload_verified"]
+    C --> D["4. Fill Verified Fields & Live Read-Back<br/>assist · 0 guesses · honeypots blank"]
+    D --> E{"Missing Required<br/>Answers?"}
+    E -- "Yes" --> F["One Consolidated Info Request<br/>User answers or corrects"]
+    F --> D
+    E -- "No (ready_for_approval)" --> G["5. Consolidated Pre-Submit Review<br/>PDF SHA-256 · Read-Back · Payload Hash"]
+    G --> H{"Independent Per-Job<br/>Human Approval Gate"}
+    H -- "Corrections (Case A) / Skip" --> D
+    H -- "dry_run: true (Default)" --> I["Safe Stop Before Submit<br/>blocked_by: dry_run · 0 Submit clicks"]
+    H -- "dry_run: false + Fresh One-Time Token" --> J["6. Guarded Single-Attempt Submit<br/>13 Preconditions · .submit.lock · Consume Token"]
+    J --> K["7. Confirmation Polling & Durable Receipt<br/>submitted_confirmed | unconfirmed | uncertain | failed"]
+    K --> L["8. 4-Way Local Sync & Follow-Up<br/>Ledger · Triage · UI · followup (0 auto-send)"]
 ```
 
 </div>
 
-### مقارنة استهلاك التوكنز (قبل وبعد)
-
-*قياسات محلية على بيانات الاختبار وملفات مساحة العمل داخل المستودع (مقارنة محلية توضيحية وليست معيارًا خارجيًا):*
-
-| مرحلة العمل | الأسلوب التقليدي لوكلاء المتصفح | المسار السريع في Veycraft | نسبة التوفير المقاسة |
-|---|---|---|---|
-| **تحميل سياق المرشّح المتكرر** | إعادة قراءة `cv.md` + `profile.md` + `github-projects.md` (`~3,500–5,500` توكن/دورة) | ملخص `context/brief.json` خالٍ من PII عبر `veycraft brief` (`< 400` توكن، `<= 1,550` بايت) | **توفير ~86%–92%** |
-| **اكتشاف وفرز فرص الوظائف والفريلانس** | قراءة شجرة `browser_snapshot` كاملة لعدة صفحات (`~25,000–40,000` توكن/مسح) | رادار `veycraft feed-scan --all` محليًا (`~150` توكن/فرصة + تقرير `logs/radar/YYYY-MM-DD.md`) | **توفير ~90%–95%** |
-| **فحص وتعبئة النماذج متعددة الحقول** | شجرة DOM كاملة + تعبئة حقل بحقل (`~15,000–25,000` توكن/نموذج) | `browser-script distill-form` + تعبئة موحدة `batch-fill` (`~600–1,200` توكن/نموذج، `0` إرسال) | **توفير ~85%–93%** |
-
-<details>
-<summary>مثال تفصيل موثّق بالحقائق (من بيانات العرض الاصطناعية <code>evals/fixtures/candidate-profile.md</code>)</summary>
-
-<div dir="ltr" align="left">
-
-```diff
-- Built backend APIs for an e-commerce and payments app using Node.js.
-+ Built idempotent Node.js and TypeScript webhook processors backed by PostgreSQL and AWS SQS,
-+ reducing payment webhook p95 latency by 38% across $4.2M daily settlement volume [verified: candidate-profile.md].
-! Blocked claim: "Managed multi-cluster Kubernetes" (0 verified years — isolated under True Gaps)
-[ATS Keyword Coverage: 71.4% -> 92.8% (heuristic comparison, not an ATS guarantee)]
-[Status: dry_run: true · Awaiting explicit job-specific human APPROVE]
-```
-
-</div>
-
-</details>
+لمراجعة تفاصيل البنية وقواعد الانتقال بين الحالات والفرق بين الضوابط الحتمية في الكود وتوجيهات المهارات، راجع [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) و[`docs/execution-safety.md`](docs/execution-safety.md).
 
 ---
 
-## 3 مسارات عمل واقعية للمطورين
+## نموذج الأمان
 
-### 1. البحث عن الوظائف، تفصيل السيرة الذاتية، التعبئة الإرشادية، وتتبع الإيصالات
-- **الأوامر:** `veycraft resume extract` · `veycraft match` · `veycraft feed-scan --all` · `veycraft triage` · `veycraft assist` · `veycraft cdp approve-submit` · `veycraft receipt` · `veycraft followup` *(بالإضافة لمسارات المحادثة `/quick-tailor` و`/tailor-cv` و`/apply-url <url>` و`/daily-run`)*
-- **المسار المحلي المتكامل (بدون Autopilot):**
-  1. **استخراج السيرة الذاتية محليًا:** أمر `veycraft resume extract <cv.pdf|docx|md|txt|html> --write` يحلّل سيرتك الذاتية محليًا إلى `context/resume-data.json` (بـ `owner_verified: false` حتى تؤكد الحقائق بنفسك) وملخص `context/brief.json` الخالي من PII (`< 400` توكن)، مع كشف ملفات PDF الممسوحة ضوئيًا دون تعديل ملفك الأصلي.
-  2. **المطابقة المنظّمة والفرز الدائم:** أوامر `veycraft match` و`veycraft feed-scan --all` و`veycraft triage` (`list`، `shortlist`، `reject`، `reset`) تقيّم الوظائف حتميًا (مع فصل المهارات المطلوبة عن المفضلة ومنع التطابق الجزئي الخاطئ مثل `Go` داخل `Google`) وتدمج التكرارات عبر المصادر.
-  3. **تخصيص السيرة الذاتية والمراجعة الصريحة:** أمر `veycraft triage prepare <id> [--pdf]` يُنشئ حزمة مخصصة للوظيفة (`resume.md` و`resume.html` و`resume.pdf` الاختياري وتقرير التغييرات وقائمة النواقص) ويتطلب مراجعة صريحة (`veycraft triage review <id> --mark-reviewed`) قبل أي تعبئة للمتصفح.
-  4. **التعبئة الإرشادية والمراجعة قبل الإرسال:** أمر `veycraft assist <id>` يتحقق من هوية الصفحة والوظيفة، ويملأ الحقول المدعومة من الحقائق المؤكدة فقط، ويرفق ملف الـ CV المخصص المراجع، ويترك الأسئلة المجهولة وحقول كلمات المرور والـ honeypot فارغة تمامًا، ويجري قراءة حية لـ DOM (Live Read-Back)، **ويتوقف دائمًا قبل الإرسال النهائي**.
-  5. **الموافقة البشرية الصريحة لكل طلب وتوثيق الإيصالات:** وضع Autopilot ملغى تمامًا وخارج النطاق. الإرسال النهائي يتطلب دائمًا موافقة بشرية جديدة لمرة واحدة مرتبطة بهذا الطلب وبصمة النموذج الحية (`veycraft cdp approve-submit` ← `veycraft cdp click <sel> --approval-token <token>`، أو النقر اليدوي في Chrome). بعدها يلتقط `veycraft receipt capture <id> --user-submitted` دليل التأكيد (`submitted_confirmed` أو `submitted_unconfirmed` أو `submission_failed` أو `submission_uncertain`) ويزامن السجل والفرز والواجهة المحلية، بينما يتابع `veycraft followup` خطط المتابعة محليًا دون اختلاق تواريخ أو إرسال رسائل تلقائية.
-- **حدود منصات ATS:** المنصات المدعومة ونماذج ATS العامة (`LinkedIn`، `Greenhouse`، `Lever`، `Ashby`، `SmartRecruiters`، `Wellfound`، `Wuzzuf` وغيرها) تدعم التعبئة غير المُرسِلة حتى المراجعة والموافقة البشرية. أما بوابات الحسابات المعقدة (`Workday` و`Taleo`) فمضبوطة عمدًا على `max_per_platform: 0` في [`config/guardrails.yaml`](config/guardrails.yaml) لحماية الحسابات مع تسليم يدوي جاهز.
+تُفرض ضوابط الأمان برمجيًا (`bin/submission-engine.mjs`, `bin/cdp-ops.mjs`, `bin/application-state.mjs`, `bin/guided-fill.mjs`) بالتكامل مع [`config/guardrails.yaml`](config/guardrails.yaml):
 
-### 2. العمل الحر العالمي عبر المتصفح الحقيقي
-- **الأوامر:** `/freelance-service` ([المهارة 55](skills/55-freelance-profile-and-service-publisher.md)) · `/freelance-bid` ([المهارة 56](skills/56-freelance-offer-radar-and-batch-bidder.md))
-- يعمل عبر **Upwork وFiverr وFreelancer وMalt ومستقل وخمسات** أو أي منصة مخصصة: يكتب باقات خدمات محسّنة لـ SEO مع صورة غلاف مخصصة مبنية على `context/cv.md` و`context/github-projects.md`، ويصفّي المشاريع المفتوحة حسب المهارات والميزانية وجودة العميل، ويصيغ عروضًا موجزة تحفظ ملكيتك الفكرية مع تسجيلها في `tracker/freelance-proposals.md` (معزول عن Git)، ولا ينشر أو يقدّم إلا بعد **`APPROVE PUBLISH`** أو **`APPROVE <numbers>`**.
-
-### 3. إدارة مستودعات GitHub عن بُعد بدون `git clone`
-- **الأوامر:** `/github-remote` ([المهارة 54](skills/54-github-cli-remote-manager.md)) · `/github-audit` ([المهارة 11](skills/11-portfolio-and-github-auditor.md))
-- يتصفح بنية المستودعات، ويعدّل الملفات عبر REST Contents API، وينفّذ commits ذرّية متعددة الملفات عبر Git Data API، ويحدّث المواضيع والإعدادات والـ PRs وActions عبر `gh` CLI دون الحاجة لاستنساخ محلي، ويستخرج مشاريع موثّقة بالكود إلى `context/github-projects.md`.
-
-*مسارات مستقلة إضافية (لا تفرض `/setup`):* **`/demo`** (محاكاة 15 ثانية) · **`/profile-update`** · **`/linkedin-growth`** · **`/build-portfolio`** · **`/portfolio-design`** · **`/weekly-report`** — راجع [`docs/SKILL_CATALOG.md`](docs/SKILL_CATALOG.md) و[`docs/chat-commands.md`](docs/chat-commands.md).
+- **الإعداد الافتراضي `dry_run: true`:** تعمل مراحل التجهيز والتحقق من PDF والرفع وتعبئة الحقول والقراءة الحية بشكل طبيعي، بينما يُحجب الإرسال النهائي تلقائيًا (`blocked_by: dry_run`) حتى تضبط `dry_run: false` بنفسك في `config/guardrails.yaml`.
+- **وضع الموافقة `approval_mode: approve_before_submit`:** كل إرسال فعلي يتطلب موافقة بشرية صريحة وجديدة.
+- **إلغاء الإرسال التلقائي (No Autopilot):** تمت إزالة أي مسار للإرسال التلقائي بالكامل من الشيفرة وملفات السياسة.
+- **لا موافقات شاملة قابلة لإعادة الاستخدام:** كل رمز موافقة صالح لمرة واحدة فقط ومربوط تشفيريًا بمعرّف `job_id`، والرابط والنطاق، و`targetId`، وبصمة `resume.pdf`، و`form_state_sha256`، و`payload_sha256`. أي تعديل على حقل أو ملف يبطل الرمز فورًا.
+- **تنفيذ محلي لمحاولة واحدة ومنع التكرار:** يضمن القفل الحصري `.submit.lock` (`O_EXCL` مع استعادة الأقفال الميتة)، والاستهلاك الذرّي للرمز في `submit-approvals.json`، وسجل `submission-attempt.json` عدم تنفيذ نقرات إرسال مكررة أو متزامنة.
+- **عدم إعادة المحاولة تلقائيًا عند الحالات الغامضة:** حالات `submitted_confirmed` و`submitted_unconfirmed` و`submission_uncertain` تُفعّل `do_not_retry: true` وتمنع إعادة الإرسال التلقائي؛ وتتم استعادة الكتابات المتقطعة عبر `veycraft submit recover` دون إعادة الضغط على Submit.
+- **دلالات الإرسال بدقة وشفافية:** يضمن التنفيذ المحلي لمحاولة واحدة ومنع التكرار عدم تكرار الإرسال من جهازك، **ولكنه لا يضمن دلالة التسليم مرة واحدة بالضبط (exactly-once) على خادم ATS الخارجي** إذا انقطعت الشبكة أو فُصل اتصال WebSocket أثناء الإرسال أو أعاد الموقع التوجيه دون رسالة تأكيد واضحة. في تلك الحالات تُصنّف النتيجة بتحفّظ كـ `submitted_unconfirmed` أو `submission_uncertain` للتحقق البشري.
 
 ---
 
-## ملخص أوامر CLI والمسارات
+## التوافق والقيود
 
-الأدلة الكاملة: **[فهرس الـ 56 مهارة](docs/SKILL_CATALOG.md)** · **[أوامر المحادثة](docs/chat-commands.md)** · **[دليل خادم MCP](mcp/README.md)**
+### ما تم اختباره مقابل منصات ATS الخارجية
+- **النطاق المتحقق منه آليًا:** تغطي اختبارات التكامل في Chrome الحقيقي كامل المسار (توليد والتحقق من PDF، التصفح، التحقق من الرفع، تعبئة النماذج، القراءة الحية، المراجعة الموحّدة، رفض العبث بعد الموافقة، الإرسال لمرة واحدة، التأكيد المتأخر، رفض HTTP `200` غير المؤكد، تحويلات `303` غير المؤكدة، ومنع التكرار) أمام **نماذج ATS محلية تجريبية على `127.0.0.1`**.
+- **منصات ATS الإنتاجية الخارجية:** لم يتم اختبار جميع بوابات التوظيف الخارجية الإنتاجية بشكل حي. قد تتطلب تطبيقات SPA المعقدة أو أنظمة مكافحة البوتات أو العناصر المخصصة تدخلاً يدويًا.
 
-| الأمر | الوظيفة |
-|---|---|
-| `veycraft init [--global] [--ide <auto\|all\|name>]` | تهيئة مساحة العمل (`~/.veycraft` أو محليًا) وربط مهارات المحررات المكتشفة وMCP بأمان |
-| `veycraft onboard [--non-interactive \| --stdin]` | معالج إعداد في 60 ثانية ينشئ ملفات `context/` وملخص `context/brief.json` (`< 400` توكن) |
-| `veycraft resume <extract\|validate> <file> [--write] [--json]` | استخراج السيرة الذاتية محليًا (PDF/DOCX/MD/TXT/HTML) إلى `resume-data.json` والتحقق من المخطط |
-| `veycraft match <jd.txt\|jd.md\|job.json> [--json]` | مطابقة حتمية بين المرشّح والوظيفة (المهارات المطلوبة/المفضلة، الفجوات، الشروط الصارمة) |
-| `veycraft feed-scan --all [--json]` | مسح خلاصات RSS/Atom/JSON (`حد أقصى 4` متزامنة، محمي من SSRF) ← `logs/radar/YYYY-MM-DD.md` وسجل الفرز |
-| `veycraft triage <list\|show\|shortlist\|reject\|reset\|prepare\|package\|review>` | توحيد الفرز ومنع التكرار وحفظ قراراتك وتوليد ومراجعة حزمة الـ CV المخصصة لكل وظيفة |
-| `veycraft assist <triage-id> [--port 9222] [--set "<k>=<v>"] [--review-only]` | تعبئة إرشادية غير مُرسِلة للمتصفح من الحقائق المؤكدة + قراءة حية لـ DOM ومراجعة قبل الإرسال |
-| `veycraft cdp <status\|login\|close\|open\|snapshot\|eval\|click\|fill\|fill-many\|wait\|upload\|approve-submit>` | محرك Chrome CDP محلي بصفر تبعيات على `127.0.0.1` مع بوابة موافقة بشرية إلزامية (`approve-submit`) |
-| `veycraft receipt <capture\|status\|recover> <id> [--user-submitted] [--json]` | التقاط إيصال التقديم للقراءة فقط، تصنيف النتيجة الصارم، مزامنة السجل والفرز، والاستعادة بعد التوقف |
-| `veycraft followup <list\|update> [id] [--status <st>] [--date YYYY-MM-DD]` | تتبع المتابعات محليًا (حسب قاعدة `follow_up_days` أو تاريخ محدد؛ بدون اختلاق تواريخ أو إرسال تلقائي) |
-| `veycraft brief [--refresh] [--ensure-baseline-pdf] [--json]` | بناء/قراءة ملخص المرشّح (`mtimeMs + sha256`)، كاش PDF الأساسي، وحدود تخصيص السيرة الذاتية |
-| `veycraft browser-script distill-feed\|distill-form\|batch-fill` | توليد سكربتات استخراج DOM أو تعبئة نماذج موحدة آمنة بلا أي إرسال تلقائي |
-| `veycraft ui [--port <n>] [--no-open]` | تشغيل لوحة التحكم المحلية على `127.0.0.1` (الملخص، الفرز، مراجعة ما قبل الإرسال، الإيصالات، المتابعات، 56 مهارة) |
-| `veycraft mcp [--global]` | تشغيل خادم MCP أصيل عبر `stdio` (`8` أدوات قراءة فقط بلا شبكة + موارد `veycraft://`) |
-| `veycraft doctor [--global] [--strict] [--json]` | فحص Node والأصل والـ 56 مهارة والبوابات الـ 5 وخطاف الخصوصية وإعدادات MCP (للقراءة فقط افتراضيًا؛ `--fix` للتصحيح) |
-| `veycraft eval [--baseline \| --journeys]` | تشغيل اختبارات التقييم الحتمية (`20/20`) ومصفوفة رحلات العمل |
-| `veycraft route` / `audit` / `verify` / `pre-submit` | توجيه الطلبات الطبيعية، تدقيق الـ CV محليًا، التحقق من المخرجات، وفرض الحدود ومنع الكليشيهات |
+### الحدود التشغيلية والمخاطر المتبقية المعروفة
+- **حالات التدخل اليدوي:** أي تحدّي CAPTCHA أو 2FA/MFA أو بوابة تسجيل دخول أو عنصر غير مدعوم أو إطار `iframe` خارجي يوقف الأتمتة بأمان (`manual_handoff` / `needs_review`) ويفعّل قاطع الحماية لمدة 24 ساعة عند إشارات الحظر (`logs/circuit-breaker.json`). لا يستخدم Veycraft أي إضافات تسلل أو تجاوز للتحقق البشري.
+- **بوابات الحسابات المؤسسية (`Workday`, `Taleo`):** مضبوطة عمدًا على `max_per_platform: 0` (`manual_handoff`) في [`config/guardrails.yaml`](config/guardrails.yaml) لحماية حسابات المرشّح.
+- **إيصالات الإطارات الخارجية أو البريد الإلكتروني فقط:** يفحص التحقق بعد الإرسال محتوى الصفحة المعروض عبر CDP؛ فإذا ظهر التأكيد داخل إطار خارجي فقط أو أُرسل عبر البريد الإلكتروني دون رسالة في الصفحة، يُصنّف بتحفظ كـ `submitted_unconfirmed` أو `submission_uncertain` حتى يؤكده المستخدم.
+- **المخاطر المتبقية لصلاحيات NTFS ACL على Windows:** تستخدم الملفات الخاصة وسجلات المحاولات والموافقات والإيصالات صلاحيات POSIX `mode: 0o600` على Linux وmacOS. على نظام Windows NTFS، لا يطبّق Node.js `0o600` قوائم تحكم وصول مخصصة (`icacls`) لكل ملف، لذا يعتمد العزل على الأجهزة متعددة المستخدمين على حدود ملف تعريف مستخدم Windows إلى جانب `.gitignore` وخطافات pre-commit وفحص `pack:check`.
+- **ملفات PDF الممسوحة ضوئيًا والمتابعات المحلية:** تُحجب ملفات PDF المكونة من صور فقط عن الاستيراد الصامت الفارغ (استخدم OCR محليًا أو قدّم ملفًا نصيًا بصيغة PDF/DOCX/Markdown). وأمر `veycraft followup` محلي بالكامل ولا يرسل بريدًا أو رسائل تلقائيًا.
 
-<details>
-<summary>الأوامر المتقدمة (محرك الجلسات، السجل الذرّي، مزامنة Notion، والصيانة)</summary>
-
-| الأمر | الوظيفة |
-|---|---|
-| `veycraft career summary\|analytics\|dashboard\|next [--json]` | ملخص التقديمات، تحليلات `MIN_N = 5`، لوحة Kanban HTML محلية، وقائمة الأولويات |
-| `veycraft career run-start\|run-triage\|run-enqueue\|prepare\|run-checkpoint\|run-resume\|run-finish` | محرك الجلسة اليومية وفرز `Tier A/B/C` وطابور الموافقة المرحلية ونقاط الحفظ |
-| `veycraft career record\|reserve\|confirm-submit\|transition\|skip\|cv-register` | تعديلات ذرّية محمية بقفل (`logs/.ledger.lock`) على السجل وإصدارات الـ CV |
-| `veycraft career sync <preview\|status\|verify-schema\|approve\|mark-in-flight\|apply-receipt\|reconcile>` | مزامنة أحادية الاتجاه إلى Notion بقاطع أمان حي (`--plan-hash` + صلاحية 24 ساعة؛ بلا كتابة خارجية من CLI) |
-| `veycraft sync-mcp [--with-veycraft] [--dry-run]` / `status` / `proof` / `bundle` / `backup` / `update` | مزامنة MCP (مع نسخ `.veycraft.bak`)، فحص الحدود، توليد بطاقة الإثبات، النسخ الاحتياطي، أو التحديث الموقّع بـ SSH |
-
-*(الأسماء البديلة القديمة `job-hunter` و`job-hunter-os` تعمل بنفس الكفاءة. ضع `--global` قبل `career` عند استخدام الأوامر الفرعية مثل `veycraft --global career sync status`.)*
-
-</details>
+### وكلاء البرمجة المدعومون
+يعمل مع **Claude Code** و**Gemini CLI** و**OpenAI Codex CLI** و**Cursor** و**Windsurf** و**GitHub Copilot / VS Code** و**Antigravity** ومضيفي **MCP** (بالإضافة إلى Cline وRoo Code وOpenCode وAWS Kiro وJetBrains Junie وZed وGoose وAider — راجع [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)).
 
 ---
 
-## يعمل مع كل وكلاء البرمجة بالذكاء الاصطناعي
+## الاختبارات والتحقق
 
-**Claude Code** · **Gemini CLI** · **OpenAI Codex CLI** · **Cursor** · **Windsurf** · **GitHub Copilot / VS Code** · **Antigravity** · **خوادم MCP** *(بالإضافة إلى Devin Desktop وCline وRoo Code وOpenCode وAWS Kiro وJetBrains Junie وZed وGoose وAider — [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md))*
+يُتحقق من كل إصدار محليًا وعبر GitHub Actions ([`.github/workflows/validate-repo.yml`](.github/workflows/validate-repo.yml)) على **Ubuntu وmacOS وWindows بإصدار Node.js 22**:
 
 <div dir="ltr" align="left">
 
 ```bash
-# اكتشاف برمجي منظم عبر JSON (صفر تعديلات على الملفات، صفر شبكة)
-veycraft --version --json && veycraft doctor --json && veycraft route "scan freelance bids" --json
-```
+# تشغيل اختبارات الوحدات والتكامل مع Chrome الحقيقي
+npm run test:unit
 
-</div>
-
-<details>
-<summary>ربط محرّر محدد (خيارات <code>--ide</code> وإعداد MCP اليدوي)</summary>
-
-<div dir="ltr" align="left">
-
-```bash
-veycraft init --global --ide codex       # ~/.codex/AGENTS.md + config.toml + ~/.agents/skills
-veycraft init --global --ide claude      # ~/.claude/commands + ~/.claude/skills + ~/.claude.json
-veycraft init --global --ide gemini      # ~/.gemini/GEMINI.md + settings.json + ~/.gemini/skills
-veycraft init --global --ide copilot     # ~/.copilot/copilot-instructions.md + mcp-config.json
-veycraft init --global --ide cursor      # ~/.cursor/rules/job-hunter.mdc + ~/.cursor/mcp.json
-veycraft init --global --ide windsurf    # ~/.windsurf/rules/ + workflows + mcp_config.json
-veycraft init --global --ide antigravity # ~/.gemini/antigravity/global_workflows + mcp_config.json
-```
-
-```json
-{ "mcpServers": { "veycraft": { "command": "npx", "args": ["-y", "veycraft", "mcp"] } } }
-```
-
-</div>
-
-</details>
-
----
-
-## الإعداد ومتطلبات المتصفح
-
-- **حواجز الأمان ([`config/guardrails.yaml`](config/guardrails.yaml)):** تأتي مضبوطة افتراضيًا على `dry_run: true` و`approval_mode: approve_before_submit` مع حدود يومية وحدود منصات (`Workday` و`Taleo` = `0`) وساعات عمل. لا تحوّل إلى `dry_run: false` إلا بعد مراجعة مساحة العمل وتأكيد جميع حقائقك.
-- **ملفات المرشّح الخاصة (`context/` — محجوبة عن Git وnpm):**
-  - `context/resume-data.json`: يولّدها `veycraft resume extract --write` بقيمة `owner_verified: false` حتى تؤكد التواريخ والمسميات والمهارات بنفسك.
-  - `context/form-answers.yaml`: إجابات الأسئلة المتكررة وتصريح العمل والراتب؛ تتطلب `owner_verified: true` صراحةً قبل أن يملأ `veycraft assist` حقول الراتب أو الوضع القانوني.
-  - `context/preferences.yaml`: الأدوار المستهدفة ونمط العمل والحد الأدنى للراتب وقاعدة `follow_up_days` الاختيارية (لا يتم اختلاق أي تاريخ متابعة إذا كانت غير محددة).
-  - `context/brief.json`: ملخص خالٍ من PII بأقل من `400` توكن (`veycraft brief`).
-- **المتصفح ومحرك CDP المحلي (`127.0.0.1`):** يعمل مع أي متصفح Chrome أو Chromium أو Edge مثبت محليًا عبر ملف تعريف معزول في `workspace/.chrome-profile/`. سجّل الدخول مرة واحدة بخصوصية عبر `veycraft cdp login` (يفتح تبويبًا جديدًا دون إغلاق تبويباتك)، وانقل أي مجلد `browser-profile/` قديم عبر `veycraft cdp migrate-profile`، وافحص الجاهزية بـ `veycraft doctor` (للقراءة فقط افتراضيًا؛ أضف `--fix` عند الرغبة بالتصحيح التلقائي).
-
----
-
-## ضمانات الأمان والخصوصية
-
-يفصل Veycraft بوضوح بين **الإنفاذ الحتمي في الكود** و**قواعد عمل الوكيل** ([`docs/execution-safety.md`](docs/execution-safety.md) · [`SECURITY.md`](SECURITY.md)):
-
-- **0 / 0 تبعيات npm:** مبني بمكتبة Node.js القياسية فقط (`dependencies: {}`, `devDependencies: {}`) دون خوادم سحابية أو مفاتيح API خارجية.
-- **لوحة تحكم محلية على `127.0.0.1` فقط:** محمية بسياسات CSP صارمة وفحص `Host`/`Origin`/`Sec-Fetch-Site` لتحديث حالات الفرز والمتابعات محليًا فقط دون أي طلبات خارجية أو إرسال تلقائي.
-- **خادم MCP خالٍ من PII بـ 8 أدوات قراءة فقط:** اتصال `stdio` محلي بالكامل (`veycraft_doctor`، `veycraft_route`، `veycraft_audit`، `veycraft_verify`، `veycraft_pre_submit`، `veycraft_career_summary`، `veycraft_career_next`، `veycraft_get_skill`) وموارد `veycraft://` المسموحة.
-- **حماية SSRF مع تثبيت DNS (`SEC-01`) ومحلات محصّنة (`SEC-03`/`SEC-04`):** كل طلب وإعادة توجيه في `feed-scan` يفحص عناوين IP المحلولة ضد الشبكات الداخلية مع حد أقصى للحجم، مع حماية صارمة لـ ZIP/DOCX ومسارات العمل.
-- **الدفاع ضد حقن الأوامر وحقول الفخ (Honeypot):** تنقية أوصاف الوظائف وعروض الفريلانس من محارف BiDi/Unicode الخفية ومعاملتها كـ `UNTRUSTED_EXTERNAL_DATA` مع عزل حقول الـ honeypot وتركها فارغة تمامًا.
-- **عزل صارم في Git وحزم npm:** مجلدات `context/*` (عدا `*.example`) و`logs/` و`logs/radar/` و`tracker/` و`*.pdf` و`browser-profile/` و`workspace/.chrome-profile/` و`.env` محجوبة بـ `.gitignore` وخطاف `.git/hooks/pre-commit` وفحص `npm run pack:check`.
-- **بوابات موافقة بشرية غير مشروطة (صفر Autopilot):** وضع `dry_run: true` افتراضي، ووضع Autopilot للإرسال التلقائي محذوف تمامًا، وأداتا `assist` و`batch-fill` لا تستدعيان `.submit()` ولا تضغطان Submit/Publish أبدًا، وكل إرسال نهائي يتطلب موافقة بشرية صريحة لمرة واحدة مرتبطة بالطلب وبصمة النموذج (`veycraft cdp approve-submit` ← `cdp click --approval-token <token>` أو النقر اليدوي في Chrome).
-
-### القيود المعروفة
-- **إيصالات الإطارات الخارجية أو البريد الإلكتروني فقط:** يفحص التقاط الإيصالات الصفحة المعروضة حيًا عبر CDP؛ وإذا ظهر التأكيد داخل إطار `iframe` من نطاق خارجي فقط أو عبر البريد الإلكتروني دون رسالة تأكيد في الصفحة، يُصنَّف بتحفظ كـ `submitted_unconfirmed` أو `submission_uncertain` حتى يؤكده المستخدم.
-- **المتابعات محلية بالكامل:** أوامر `veycraft followup` ولوحة التحكم تسجّل الحالة والملاحظات محليًا فقط دون خدمة إشعارات خلفية ودون أي إرسال تلقائي لرسائل البريد أو LinkedIn.
-- **بوابات الحسابات المؤسسية (`Workday` و`Taleo`):** مضبوطة عمدًا على `max_per_platform: 0` (`manual_handoff`) لحماية حسابات المرشح.
-- **ملفات PDF الممسوحة ضوئيًا (صور فقط):** تُكتشف وتُحجب عن الاستيراد الصامت الفارغ وتتطلب تشغيل OCR محلي أو تقديم نسخة PDF نصية أو DOCX أو Markdown.
-
-![بطاقة الإثبات القابلة لإعادة الإنتاج لمشروع Veycraft](assets/proof-card.svg)
-
----
-
-## حل المشكلات والمساهمة
-
-| المشكلة | الحل |
-|---|---|
-| **حجب النقر على Submit (`dry_run` أو `approval_required`)** | بوابة أمان مقصودة. راجع القراءة الحية لـ DOM، واضبط `dry_run: false` في `config/guardrails.yaml` عند الجاهزية، ثم أصدر رمز موافقة لمرة واحدة عبر `veycraft cdp approve-submit` (أو اضغط Submit يدويًا في Chrome). |
-| **ملف تعريف Chrome مقفل أو منفذ CDP مشغول** | شغّل `veycraft cdp close` أو `veycraft unlock` (يرفض إنهاء العمليات النشطة)؛ كما يختار `veycraft cdp` منفذًا بديلًا تلقائيًا إذا كان `9222` مشغولًا. |
-| **بوابة تسجيل دخول أو انتهاء الجلسة** | شغّل `veycraft cdp login` لفتح تبويب تسجيل دخول دون إغلاق تبويباتك داخل `workspace/.chrome-profile/`، وسجّل الدخول بخصوصية ثم استكمل العمل. |
-| **رفض ملف PDF ممسوح ضوئيًا (صور فقط)** | يحجب Veycraft الاستيراد الصامت الفارغ لملفات الصور. استخرج النص عبر OCR محلي أو مرّر ملف PDF نصي أو DOCX أو Markdown إلى `veycraft resume extract`. |
-| **توقف مزامنة الإيصال أو قفل السجل** | شغّل `veycraft receipt recover <triage-id>` لاستكمال المزامنة بأمان، أو `veycraft career lock-status` لفحص الأقفال والمعاملات العالقة. |
-
-### المساهمة والتطوير المحلي
-
-نرحّب بالمساهمات — راجع [`CONTRIBUTING.md`](CONTRIBUTING.md). يجب أن تحافظ كل طلبات الدمج (PRs) على:
-- **صفر تبعيات** (`dependencies: {}` و`devDependencies: {}` مع Node.js `>= 22.0.0`).
-- **صفر Autopilot وبوابة موافقة بشرية إلزامية لكل تقديم نهائي.**
-- **نجاح كامل حزمة التحقق المحلية** (`npm run test:unit && npm run prepublishOnly`).
-
-## التحديث والإزالة والتطوير
-
-التحديث أو إزالة أداة CLI **لا يحذف ولا يستبدل أبدًا** ملفاتك الخاصة في `context/` أو `logs/` أو `tracker/` أو `config/guardrails.yaml` أو `workspace/.chrome-profile/` أو أي `browser-profile/` قديم.
-
-<div dir="ltr" align="left">
-
-```bash
-# تحديث الأداة عالميًا وتحديث المهارات بأمان
-npm update -g veycraft && veycraft update --global
-
-# إزالة الأداة العالمية فقط (تبقى بياناتك في ~/.veycraft سليمة)
-npm uninstall -g veycraft
-
-# تشغيل كامل اختبارات التحقق (فحص الصياغة، 20/20 تقييم، اختبارات الرحلات والوحدات + pack:check)
+# تشغيل بوابة الإصدار الكاملة (فحص الصياغة، 20/20 تقييم، اختبارات الرحلات، وفحص pack:check)
 npm run prepublishOnly
 ```
 
 </div>
 
-- **فهرس الوثائق:** [`AGENTS.md`](AGENTS.md) · [`skills/REGISTRY.md`](skills/REGISTRY.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/SKILL_CATALOG.md`](docs/SKILL_CATALOG.md) · [`docs/chat-commands.md`](docs/chat-commands.md) · [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) · [`docs/execution-safety.md`](docs/execution-safety.md) · [`PLATFORMS.md`](PLATFORMS.md) · [`ACCEPTANCE.md`](ACCEPTANCE.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`HIRED.md`](HIRED.md)
+نتائج التحقق الفعلية للإصدار `v3.1.1`:
+- **حزمة التقييم الحتمية:** نجاح `20/20` في الاختبار المرجعي و`20/20` في اختبار المخرجات الحية.
+- **مصفوفة رحلات العمل والتكامل مع Chrome (`eval --journeys`):** نجاح `232/232` اختبارًا.
+- **فحوصات CI عبر الأنظمة (`validate-repo.yml`):** نجاح `validate` و`cli-smoke` على `ubuntu-latest` و`macos-latest` و`windows-latest` (بما في ذلك اختبارات `init` و`doctor` و`eval` و`mcp` في مجلدات معزولة).
+- **سلامة الحزمة (`npm run pack:check`):** `273` ملفًا، `0` تبعيات تشغيل، `0` تبعيات تطوير، و`0` ملفات خاصة.
+
+---
+
+## بنية المستودع
+
+<div dir="ltr" align="left">
+
+```text
+veycraft/
+├── bin/          # Zero-dependency CLI, PDF engine, CDP ops, state machine, submission & receipt engines, MCP & UI servers
+├── skills/       # 56 Markdown playbooks (43 core + 13 platform playbooks) + REGISTRY.md
+├── config/       # Default safety guardrails (guardrails.yaml: dry_run: true) and invariants.txt
+├── schemas/      # JSON schemas for resume data, ledger, runs, profile plans, and receipts
+├── templates/    # Single-column semantic ATS resume and cover-letter templates
+├── ui/           # Loopback-only 127.0.0.1 Mission Control UI (zero external requests)
+├── evals/        # Deterministic 20-assertion eval harness, synthetic fixtures, and node:test suites
+├── docs/         # Architecture, execution safety, compatibility, skill catalog, and command guides
+├── mcp/          # Native 8-tool read-only MCP setup guides and templates
+├── scripts/      # Inspectable cross-OS installers (install.sh, install.ps1)
+└── assets/       # Public demo GIF and proof-card assets
+```
+
+</div>
+
+---
+
+## الأمان والخصوصية
+
+- **صفر تبعيات في سلسلة التوريد:** يفرض `package.json` بقاء `"dependencies": {}` و`"devDependencies": {}`.
+- **حدود خصوصية محلية أولاً:** مجلدات `context/*` (عدا `*.example`) و`logs/` و`tracker/` و`*.pdf` و`workspace/.chrome-profile/` و`browser-profile/` و`.env` محجوبة في `.gitignore` وبخطاف `.git/hooks/pre-commit` ومستبعدة من حزم npm (`npm run pack:check`).
+- **الحماية من حقن الأوامر وSSRF:** تُنقّى أوصاف الوظائف الخارجية من محارف Unicode/BiDi الخفية وتُعامل كبيانات غير موثوقة؛ ويفحص `feed-scan` وCDP عناوين IP المحلولة ضد النطاقات الداخلية (`SEC-01`)؛ وتغلق محلات ZIP/DOCX ومسارات العمل بأمان عند الخطأ (`SEC-03`/`SEC-04`).
+- **التوقيع والأصل الرقمي:** جميع الإصدارات الرسمية موقّعة بمفتاح `@redasalem` وتُنشر على npm عبر GitHub OIDC Trusted Publishing مع Sigstore SLSA Provenance. لاحظ أن مزوّد نموذج الذكاء الاصطناعي في محرّرك يعالج المحادثات وفق سياسته الخاصة؛ استخدم نموذجًا محليًا إذا تطلب عملك خصوصية كاملة دون اتصال.
+
+راجع [`SECURITY.md`](SECURITY.md) للإبلاغ عن الثغرات و[`docs/execution-safety.md`](docs/execution-safety.md) لتفاصيل حدود الحماية.
+
+---
+
+## المساهمة
+
+نرحّب بالمساهمات — راجع [`CONTRIBUTING.md`](CONTRIBUTING.md) و[`ACCEPTANCE.md`](ACCEPTANCE.md) و[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). يجب أن تلتزم كل طلبات الدمج (PRs) بـ:
+- **صفر تبعيات npm** (`dependencies: {}`, `devDependencies: {}`, Node.js `>= 22.0.0`).
+- **صفر إرسال تلقائي (No Autopilot) وموافقة بشرية إلزامية لكل طلب قبل الإرسال.**
+- **نجاح كامل الاختبارات المحلية** (`npm run test:unit` و`npm run prepublishOnly`).
+
+---
+
+## الوثائق والروابط
+
+- **الحزمة والإصدارات:** [npm (`veycraft@3.1.1`)](https://www.npmjs.com/package/veycraft) · [الإصدار `v3.1.1`](https://github.com/redasalem/veycraft/releases/tag/v3.1.1) · [جميع الإصدارات](https://github.com/redasalem/veycraft/releases) · [سجل التغييرات](CHANGELOG.md)
+- **الأدلة:** [`AGENTS.md`](AGENTS.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/execution-safety.md`](docs/execution-safety.md) · [`docs/SKILL_CATALOG.md`](docs/SKILL_CATALOG.md) · [`docs/chat-commands.md`](docs/chat-commands.md) · [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) · [`docs/AGENT_QUEUE_PLAYBOOK.md`](docs/AGENT_QUEUE_PLAYBOOK.md) · [`mcp/README.md`](mcp/README.md) · [`PLATFORMS.md`](PLATFORMS.md)
+- **الدعم والبلاغات:** [مشكلات GitHub](https://github.com/redasalem/veycraft/issues) · [المعاينة التفاعلية](https://redasalem.github.io/veycraft/) · [`HIRED.md`](HIRED.md)
 
 ## الرخصة والأصل
 
-مرخص تحت رخصة [MIT](LICENSE) — Copyright (c) 2026 Reda Salem (`@redasalem`). راجع [`NOTICE`](NOTICE) و[`AUTHORS.md`](AUTHORS.md) و[`PROVENANCE.json`](PROVENANCE.json).
+مرخّص تحت رخصة [MIT](LICENSE) — Copyright (c) 2026 Reda Salem (`@redasalem`). راجع [`NOTICE`](NOTICE) و[`AUTHORS.md`](AUTHORS.md) و[`PROVENANCE.json`](PROVENANCE.json).
+
+مستلهم من أنماط مفتوحة المصدر من [`career-ops-hq/career-ops`](https://github.com/career-ops-hq/career-ops) و[`obra/superpowers`](https://github.com/obra/superpowers) و[`anthropics/skills`](https://github.com/anthropics/skills) / [`agentskills.io`](https://agentskills.io/).
 
 </div>
