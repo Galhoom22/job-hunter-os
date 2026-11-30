@@ -629,32 +629,45 @@ export async function renderHtmlViaChromeCdpPdf(html, {
 
     const wsInfo = await new Promise((resolve, reject) => {
       let stderrBuf = '';
-      const deadline = setTimeout(() => reject(new Error('Timed out waiting for headless Chrome DevTools port.')), 15000);
+      let settled = false;
+      const finishResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        clearInterval(poller);
+        resolve(val);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        clearInterval(poller);
+        reject(err);
+      };
       const checkActivePortFile = () => {
+        if (settled) return;
         const activeFile = path.join(tmpProfile, 'DevToolsActivePort');
-        if (fs.existsSync(activeFile)) {
+        try {
+          if (!fs.existsSync(activeFile)) return;
           const lines = fs.readFileSync(activeFile, 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
           if (lines.length >= 2 && /^\d+$/.test(lines[0])) {
-            clearTimeout(deadline);
-            clearInterval(poller);
-            resolve({ port: Number(lines[0]) });
+            finishResolve({ port: Number(lines[0]) });
           }
+        } catch {
+          // Transient EBUSY/EACCES/ENOENT while Chrome writes DevToolsActivePort on Windows — retry next tick.
         }
       };
       const poller = setInterval(checkActivePortFile, 100);
+      const deadline = setTimeout(() => finishReject(new Error('Timed out waiting for headless Chrome DevTools port.')), 15000);
       child.stderr?.on('data', (chunk) => {
         stderrBuf += chunk.toString('utf8');
         const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
         if (m) {
-          clearTimeout(deadline);
-          clearInterval(poller);
-          resolve({ port: Number(m[1]) });
+          finishResolve({ port: Number(m[1]) });
         }
       });
       child.once('exit', (code) => {
-        clearTimeout(deadline);
-        clearInterval(poller);
-        reject(new Error(`Headless Chrome exited prematurely (code=${code}).`));
+        finishReject(new Error(`Headless Chrome exited prematurely (code=${code}).`));
       });
     });
 
