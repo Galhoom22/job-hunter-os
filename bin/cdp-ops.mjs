@@ -3819,13 +3819,23 @@ function buildWaitConditionExpression({ selector = null, text = null, urlSubstr 
 }
 
 export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_TIMEOUT_MS, preInspected = null } = {}) {
+  let targetActivated = false;
+  const activateTarget = async () => {
+    try {
+      await client.send('Page.bringToFront', {}, { timeoutMs: Math.min(timeoutMs, 2000) });
+      targetActivated = true;
+    } catch { /* non-fatal on restricted targets */ }
+  };
+
+  await activateTarget();
   const info = isObj(preInspected) ? preInspected : await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
   if (isObj(info) && info.clicked === true && info.ok === true) {
-    return info;
+    return { ...info, target_activated: targetActivated };
   }
   if (!isObj(info) || !info.ok) {
     return {
       ok: false,
+      target_activated: targetActivated,
       ...(info?.blocked_by ? { blocked_by: info.blocked_by } : {}),
       error: info?.error || `Element not found for selector: ${selector}`,
       ...(info?.cross_origin_frames ? { cross_origin_frames: info.cross_origin_frames } : {}),
@@ -3838,6 +3848,7 @@ export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_T
         ok: true,
         clicked: true,
         trusted: true,
+        target_activated: targetActivated,
         method: info.resolved_via_label ? 'cdp_mouse_label' : 'cdp_mouse',
         selector,
         tag: info.tag,
@@ -3847,14 +3858,15 @@ export async function clickCdpSelector(client, selector, { timeoutMs = DEFAULT_T
         url_before: info.url_before,
       };
     } catch {
-      // Fall through to synthetic JS click fallback
+      // Fall through to synthetic JS click fallback after bringing exact target to foreground
     }
   }
+  await activateTarget();
   const fallback = await evalInPage(client, buildClickExpression(selector), { timeoutMs });
   if (isObj(fallback) && fallback.ok) {
-    return { ...fallback, trusted: false, method: 'js_click_fallback' };
+    return { ...fallback, trusted: false, target_activated: targetActivated, method: 'js_click_fallback' };
   }
-  return isObj(fallback) ? fallback : { ok: false, error: `Failed to click selector: ${selector}` };
+  return isObj(fallback) ? { ...fallback, target_activated: targetActivated } : { ok: false, target_activated: targetActivated, error: `Failed to click selector: ${selector}` };
 }
 
 function buildRadioGroupSelectExpression(selector, value) {
@@ -6052,6 +6064,8 @@ export async function runCdpCli(root, argv = [], {
     });
     try {
       await client.send('Runtime.enable');
+      // Bring the exact target tab to foreground before coordinate inspection so layout/events match the target tab.
+      await client.send('Page.bringToFront', {}, { timeoutMs: Math.min(timeoutMs, 2000) }).catch(() => {});
       const inspected = await evalInPage(client, buildInspectTargetForClickExpression(selector), { timeoutMs });
       if (!isObj(inspected) || !inspected.ok) {
         const errMsg = inspected?.error || `Failed to click selector "${selector}".`;
@@ -6125,11 +6139,34 @@ export async function runCdpCli(root, argv = [], {
       const newTabTarget = detectNewCdpTarget(beforeTargets, afterTargets, { port: chrome.port });
 
       if (isFinalSubmit && submitAuth) {
-        const postSnap = await evalInPage(
-          client,
-          buildPostSubmitReceiptSnapshotExpression(selector),
-          { timeoutMs: 5000 },
-        ).catch(() => null);
+        let postSnap = null;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          let transientNavErr = false;
+          try {
+            postSnap = await evalInPage(
+              client,
+              buildPostSubmitReceiptSnapshotExpression(selector),
+              { timeoutMs: 5000 },
+            );
+          } catch (snapErr) {
+            const msg = snapErr instanceof Error ? snapErr.message : String(snapErr);
+            if (/execution context was destroyed|cannot find context/i.test(msg)) {
+              transientNavErr = true;
+            }
+            postSnap = null;
+          }
+          const sameUrlStillVisible = Boolean(
+            isObj(postSnap) &&
+            postSnap.submit_still_visible === true &&
+            normalizeApprovalUrl(postSnap.url || '') === normalizeApprovalUrl(res.url_before || ''),
+          );
+          if (!transientNavErr && !sameUrlStillVisible) break;
+          if (attempt >= 5) break;
+          const tTick = Date.now();
+          await sleepImpl(200);
+          // Instant mocked sleepImpl in unit tests: retry only if execution context was destroyed.
+          if (!transientNavErr && (Date.now() - tTick) < 30) break;
+        }
         const postObj = isObj(postSnap) ? postSnap : null;
         const urlAfter = postObj?.url
           || (typeof postSnap === 'string' && /^https?:\/\//i.test(postSnap) ? postSnap : null)

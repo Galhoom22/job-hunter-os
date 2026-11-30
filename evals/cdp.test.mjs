@@ -1198,7 +1198,7 @@ test('14. Trusted CDP click dispatches Input.dispatchMouseEvent, cdp fill uses I
     let currentChecked = false;
 
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable') {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -1463,7 +1463,7 @@ test('15. Combobox/typeahead support (role="combobox" & --combobox) types via In
     let liveValue = '';
 
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable') {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -1651,7 +1651,7 @@ test('16. Multi-tab ATS target switching, human jitter helper, and strict submis
       throw new Error(`Unexpected path ${endpointPath}`);
     };
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable' || req.method === 'Input.dispatchMouseEvent') {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.bringToFront' || req.method === 'Input.dispatchMouseEvent') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -2013,7 +2013,7 @@ test('18. P0.1 Submit Security Gate: precedence, one-time human approval binding
     let lastEvalParams = null;
 
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable') {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -2582,6 +2582,9 @@ test('20. Real Local Chrome E2E against isolated 127.0.0.1 mock ATS form (submis
       '--port', String(cdpPort), '--target', formTargetId, '--json',
     ], liveOpts);
     assert.equal(submitRes.exitCode, 0, JSON.stringify(submitRes.data));
+    assert.equal(submitRes.data.target_id, formTargetId);
+    assert.equal(submitRes.data.target_activated, true);
+    assert.match(String(submitRes.data.url_after || ''), /\/submitted\b/);
     assert.equal(submitRes.data.submitted, true);
     assert.equal(submitRes.data.receipt_verified, true);
     assert.equal(submitCount, 1);
@@ -2843,7 +2846,7 @@ test('21. P0 Security Remediation Round 2 Red-Team Suite: SEC-P0-01..06, SEC-P0-
       throw new Error(`Unexpected ${endpointPath}`);
     };
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable') {
+      if (req.method === 'Runtime.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -3115,8 +3118,14 @@ test('22. Phase 2 CDP Target Management: --target/--target-id parity, session pe
       throw new Error(`Unexpected path ${endpointPath}`);
     };
 
+    const fetchMethods = [];
     MockWebSocket.handler = (sock, req) => {
-      if (req.method === 'Runtime.enable' || req.method === 'Page.enable') {
+      if (req.method === 'Fetch.enable' || req.method === 'Fetch.disable') {
+        fetchMethods.push(req.method);
+        sock.receive({ id: req.id, result: {} });
+        return;
+      }
+      if (req.method === 'Runtime.enable' || req.method === 'Page.enable' || req.method === 'Page.bringToFront') {
         sock.receive({ id: req.id, result: {} });
         return;
       }
@@ -3195,6 +3204,7 @@ test('22. Phase 2 CDP Target Management: --target/--target-id parity, session pe
     });
     assert.equal(navFail.exitCode, 1);
     assert.equal(navFail.data.error_code, 'navigation_failed');
+    assert.deepEqual(fetchMethods, ['Fetch.enable', 'Fetch.disable']);
 
     // 7. Persistent .veycraft-cdp-session.json strips query, fragment, path & credentials, sets 0600 mode, and fails closed on stale targets after restart
     writeRecordedCdpSession(profileDir, {
