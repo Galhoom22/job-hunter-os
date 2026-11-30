@@ -612,19 +612,44 @@ export async function renderHtmlViaChromeCdpPdf(html, {
   const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'veycraft-cdp-pdf-'));
   let child = null;
   try {
+    // When HOME/USERPROFILE is redirected to an empty temp directory (e.g. isolated CI tests),
+    // Chrome's OS Keychain (macOS) and DPAPI/COM sandbox (Windows) can stall even though all
+    // browser state is isolated inside `--user-data-dir=${tmpProfile}`. Restore real OS home
+    // for Chrome's subprocess env only.
+    const spawnEnv = { ...env };
+    try {
+      const realOsHome = platform === 'win32'
+        ? ((env?.HOMEDRIVE && env?.HOMEPATH) ? path.join(env.HOMEDRIVE, env.HOMEPATH) : os.userInfo().homedir)
+        : os.userInfo().homedir;
+      if (realOsHome && fs.existsSync(realOsHome)) {
+        spawnEnv.HOME = realOsHome;
+        if (platform === 'win32') spawnEnv.USERPROFILE = realOsHome;
+      }
+    } catch { /* fallback to caller env */ }
+
     child = spawn(
       browser,
       [
         '--headless=new',
         '--disable-gpu',
+        ...(platform === 'linux' && env?.CI === 'true' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+        '--use-mock-keychain',
+        '--password-store=basic',
+        '--no-proxy-server',
+        '--disable-extensions',
+        '--disable-component-update',
+        '--disable-crash-reporter',
         '--no-first-run',
         '--no-default-browser-check',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--metrics-recording-only',
         '--remote-debugging-port=0',
         '--remote-debugging-address=127.0.0.1',
         `--user-data-dir=${tmpProfile}`,
         'about:blank',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
+      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: spawnEnv },
     );
 
     const wsInfo = await new Promise((resolve, reject) => {
@@ -731,7 +756,10 @@ export async function renderHtmlViaChromeCdpPdf(html, {
       reason: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    if (child && !child.killed) {
+    if (child && child.exitCode === null) {
+      if (platform === 'win32' && child.pid) {
+        try { spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); } catch { /* ignore */ }
+      }
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
     }
     try { fs.rmSync(tmpProfile, { recursive: true, force: true }); } catch { /* ignore */ }

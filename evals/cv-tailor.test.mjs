@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withChromeTestLock } from './chrome-test-lock.mjs';
 
 const LOCAL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = [
@@ -599,54 +600,56 @@ test('7. Chrome CDP Page.printToPDF (in-memory Page.setDocumentContent) renders 
     t.skip('No local Chrome/Edge/Chromium installed in this environment');
     return;
   }
-  const ws = makeTempWs();
-  try {
-    const draft = {
-      headline: 'Full-Stack Software Engineer',
-      contact: {
-        name: 'Karim Hassan',
-        email: 'karim.hassan@synthetic.example',
-        phone: '+201112223334',
-        location: 'Cairo, Egypt',
-      },
-      verified_links: [{ label: 'GitHub', url: 'https://github.com/karim-synthetic' }],
-      summary: 'مهندس برمجيات متكامل لبناء منصات الويب باستخدام React و Next.js و Node.js.',
-      skills: ['React', 'Next.js', 'TypeScript', 'Node.js', 'PostgreSQL'],
-      experience: [
-        {
-          title: 'Full-Stack Engineer',
-          company: 'NileCloud',
-          date_range: '2023-01 - Present',
-          bullets: ['تطوير واجهات مستخدم ثنائية اللغة تدعم RTL وواجهات برمجة التطبيقات REST.'],
+  await withChromeTestLock('cv-tailor-cdp-pdf', async () => {
+    const ws = makeTempWs();
+    try {
+      const draft = {
+        headline: 'Full-Stack Software Engineer',
+        contact: {
+          name: 'Karim Hassan',
+          email: 'karim.hassan@synthetic.example',
+          phone: '+201112223334',
+          location: 'Cairo, Egypt',
         },
-      ],
-      projects: [{ title: 'ArabiaSaaS', tech: 'Next.js, TypeScript', description: 'منصة إدارة مشاريع باللغتين العربية والإنجليزية.' }],
-      education: [{ degree: 'B.Sc. Information Systems', institution: 'Cairo University', end_date: '2022' }],
-    };
+        verified_links: [{ label: 'GitHub', url: 'https://github.com/karim-synthetic' }],
+        summary: 'مهندس برمجيات متكامل لبناء منصات الويب باستخدام React و Next.js و Node.js.',
+        skills: ['React', 'Next.js', 'TypeScript', 'Node.js', 'PostgreSQL'],
+        experience: [
+          {
+            title: 'Full-Stack Engineer',
+            company: 'NileCloud',
+            date_range: '2023-01 - Present',
+            bullets: ['تطوير واجهات مستخدم ثنائية اللغة تدعم RTL وواجهات برمجة التطبيقات REST.'],
+          },
+        ],
+        projects: [{ title: 'ArabiaSaaS', tech: 'Next.js, TypeScript', description: 'منصة إدارة مشاريع باللغتين العربية والإنجليزية.' }],
+        education: [{ degree: 'B.Sc. Information Systems', institution: 'Cairo University', end_date: '2022' }],
+      };
 
-    const pdfPath = path.join(ws, 'logs', 'resumes', 'arabic-cdp', 'resume.pdf');
-    const res = await generateAndValidateResumePdf({
-      draft,
-      pdfPath,
-      boundary: ws,
-      preferEngine: 'chrome',
-      expected: {
-        name: 'Karim Hassan',
-        email: 'karim.hassan@synthetic.example',
-        phone: '+201112223334',
-        experience: draft.experience,
-        projects: draft.projects,
-        links: draft.verified_links,
-      },
-    });
-    assert.equal(res.ok, true, res.error);
-    assert.equal(res.engine, 'chrome_cdp_print_to_pdf');
-    assert.ok(/[\u0600-\u06FF\uFE70-\uFEFF]/.test(res.validation.extracted_text), 'Arabic glyphs must be preserved in extracted PDF text');
-    assert.ok(res.link_annotations.includes('https://github.com/karim-synthetic'));
-    assert.equal(fs.existsSync(path.join(path.dirname(pdfPath), 'resume.html')), false);
-  } finally {
-    fs.rmSync(ws, { recursive: true, force: true });
-  }
+      const pdfPath = path.join(ws, 'logs', 'resumes', 'arabic-cdp', 'resume.pdf');
+      const res = await generateAndValidateResumePdf({
+        draft,
+        pdfPath,
+        boundary: ws,
+        preferEngine: 'chrome',
+        expected: {
+          name: 'Karim Hassan',
+          email: 'karim.hassan@synthetic.example',
+          phone: '+201112223334',
+          experience: draft.experience,
+          projects: draft.projects,
+          links: draft.verified_links,
+        },
+      });
+      assert.equal(res.ok, true, res.error);
+      assert.equal(res.engine, 'chrome_cdp_print_to_pdf');
+      assert.ok(/[\u0600-\u06FF\uFE70-\uFEFF]/.test(res.validation.extracted_text), 'Arabic glyphs must be preserved in extracted PDF text');
+      assert.ok(res.link_annotations.includes('https://github.com/karim-synthetic'));
+      assert.equal(fs.existsSync(path.join(path.dirname(pdfPath), 'resume.html')), false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
 
 test('8. Fails closed on unsupported Unicode/Arabic characters when Chrome CDP is unavailable (never produces broken glyphs or HTML fallback)', () => {
