@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-11-30 — End-to-End Application Pipeline Reliability, PDF-Only Engine & Guarded Idempotent Submission (Phases 1–4)
+
+### Added & Improved
+- **Strict PDF-Only Resume Pipeline & Chrome CDP `Page.printToPDF` (`bin/pdf-engine.mjs`, `bin/cv-tailor.mjs`, `bin/fast-ops.mjs`):**
+  - Renders tailored resumes and cached baseline CVs exclusively as validated PDF artifacts (`%PDF-`/`%%EOF` + SHA-256 verification), using Chrome CDP `Page.printToPDF` via in-memory `Page.setDocumentContent` for rich layouts, Unicode, and Arabic RTL shaping, and failing closed when unsupported glyphs would produce broken output without Chrome.
+  - Preserves pre-existing manually created user files (`resume.html`, `resume.md`) outside Veycraft manifests while excluding them from artifact selection and browser uploads.
+- **CDP Session Stability, Target Locking & Blocker Classification (`bin/cdp-ops.mjs`, `bin/guided-fill.mjs`):**
+  - Unified `--target` / `--target-id` onto canonical `targetId`, preserved the active tab across redirects, implemented bounded WebSocket reconnection to the same `targetId` without silently switching tabs or spawning blank tabs, verified file-input selection vs. visible ATS attachment badges (`DOM.setFileInputFiles`, `Page.fileChooserOpened`), and added controlled blocker detection (CAPTCHA, MFA, login wall, cross-origin iframe, unexpected required fields, and unsupported controls).
+- **Unified 17-State Application Machine, Consolidated Review & Correction Flow (`bin/application-state.mjs`, `bin/guided-fill.mjs`):**
+  - Implemented strict state transitions up through `ready_for_approval` and `approved_for_submission`, consolidated missing required questions into a single request, generated one Consolidated Pre-Submit Review bound to `form_state_sha256` and `payload_sha256`, and added `applyApplicationCorrections` (`Case A` review-only refresh vs. `Case B` explicit single-application authorization without redundant PDF rebuilds or second prompts).
+- **Guarded Idempotent Local Submission & Recovery (`bin/submission-engine.mjs`, `bin/post-submit.mjs`, `veycraft submit <id|status|recover>`):**
+  - Enforces 13 pre-submission checks (plus live DOM tamper and `dry_run: true` gating via `evaluateCdpSubmitGuard`), acquires an exclusive `.submit.lock` (`O_EXCL` + dead-PID stale recovery), atomically consumes single-use `submit-approvals.json` tokens, executes at most one Submit click with bounded confirmation polling across transient `303` context loss, persists durable `submission-attempt.json` and redacted `receipt-attempt-*.json` records, blocks automatic retries (`do_not_retry: true`) on `submitted_confirmed`, `submitted_unconfirmed`, and `submission_uncertain`, and recovers interrupted writes via `veycraft submit recover` without re-clicking Submit.
+- **CLI Performance & Release Checks (`bin/cli.mjs`, `package.json`):**
+  - Lazy-loaded heavy subcommand handlers (`assist`, `submit`, `receipt`, `followup`) so `veycraft doctor --json` meets `< 1s` pre-flight budgets under concurrency, and configured `test:unit` with `--test-concurrency=4` alongside `pack:check` coverage for new modules (`0/0` npm dependencies preserved).
+
+### Operational Boundaries & Known Limitations
+- **Local Single-Attempt Semantics vs. External ATS Delivery:** `veycraft submit` enforces **local** single-attempt execution and duplicate prevention, not guaranteed external server-side exactly-once delivery across unreliable networks or ambiguous redirects.
+- **Verified Local Mock ATS vs. External Providers:** Automated headless Chrome E2E verification covers local `127.0.0.1` mock ATS applications; live external production ATS behavior has not been universally verified (`Workday`/`Taleo` remain `max_per_platform: 0`).
+- **Windows File Permission / ACL Residual Risk:** POSIX `mode: 0o600` on private files relies on OS user-profile boundaries rather than restrictive per-file NTFS ACLs (`icacls`) on Windows.
+
 ## [3.0.0] - 2026-11-29 — Zero-Autopilot Security Baseline & End-to-End Local Career Pipeline (P0–P1.7)
 
 ### Breaking Security & Policy Changes (P0)
