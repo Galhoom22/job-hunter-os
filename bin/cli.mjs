@@ -742,7 +742,7 @@ function scaffoldFrom(srcRoot, targetRoot, { isUpdate = false, ide = 'all' } = {
   for (const dir of SCAFFOLD_DIRS) {
     copyTree(path.join(srcRoot, dir), path.join(targetRoot, dir), {
       preserve: isUpdate ? dir === 'config' : dir === 'config',
-      filter: name => !name.includes('import.json'),
+      filter: name => !name.includes('import.json') && !name.endsWith('.local.yaml'),
     });
   }
   const srcInvariants = path.join(srcRoot, 'config', 'invariants.txt');
