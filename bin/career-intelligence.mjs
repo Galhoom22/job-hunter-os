@@ -3391,6 +3391,19 @@ function readPreSubmitGuardrails(root, sourceRoot, { home = os.homedir() } = {})
   const mDry = gText.match(/^[ \t]*dry_run:[ \t]*(true|false)\b/m);
   if (mDry) settings.dry_run = mDry[1] === 'true';
 
+  // Optional gitignored local override (config/guardrails.local.yaml) so developers can enable
+  // live APPROVE-gated submissions locally without modifying the tracked safe default on main.
+  const isTestRun = process.env.VEYCRAFT_IGNORE_LOCAL_GUARDRAILS === '1'
+    || process.execArgv.includes('--test')
+    || process.argv.includes('--test');
+  const localGuardFile = path.join(path.resolve(root), 'config', 'guardrails.local.yaml');
+  if (!isTestRun && fs.existsSync(localGuardFile)) {
+    refuseSymlink(localGuardFile, path.resolve(root), home);
+    const localText = fs.readFileSync(localGuardFile, 'utf8');
+    const mLocalDry = localText.match(/^[ \t]*dry_run:[ \t]*(true|false)\b/m);
+    if (mLocalDry) settings.dry_run = mLocalDry[1] === 'true';
+  }
+
   const mCap = gText.match(/^[ \t]*max_applications_per_day:[ \t]*(\d+)\b/m);
   if (mCap) settings.max_applications_per_day = Number(mCap[1]);
 
