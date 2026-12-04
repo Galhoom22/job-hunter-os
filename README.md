@@ -241,7 +241,7 @@ Verified `v3.1.1` test & package results:
 - **Deterministic skill eval harness:** `20/20` baseline assertions and `20/20` live fixture assertions passing.
 - **Synthetic journey & real-Chrome integration suite (`eval --journeys`):** `240/240` passing.
 - **Cross-platform CI (`validate-repo.yml`):** `validate` + `cli-smoke` passing on `ubuntu-latest`, `macos-latest`, and `windows-latest` (including isolated `init`, `doctor`, `eval`, and `mcp` checks).
-- **Package hygiene (`npm run pack:check`):** `273` files, `0` runtime dependencies, `0` dev dependencies, `0` private files included.
+- **Package hygiene (`npm run pack:check`):** `276` files, `0` runtime dependencies, `0` dev dependencies, `0` private files included.
 
 ---
 

@@ -28,7 +28,6 @@ const SKIP_DIRS = new Set([
   'logs',
   'tracker',
   'portfolio',
-  'software-factory-all-in-one-main',
   '.chrome-profile',
   'browser-profile',
 ]);
@@ -100,7 +99,15 @@ function isPrivateRuntimeFile(relPosix) {
   const base = path.posix.basename(relPosix);
   if (/^\.env(?:\.|$)/i.test(base) && !base.endsWith('.example')) return true;
   if (/\.veycraft\.bak$/i.test(base)) return true;
-  if (relPosix === '.mcp.json' || relPosix === '.cursor/mcp.json') return true;
+  // Gitignored local MCP/override files (see .gitignore + ensurePrivateGitignore in bin/cli.mjs).
+  if ([
+    '.mcp.json',
+    '.cursor/mcp.json',
+    '.codex/config.toml',
+    '.gemini/settings.json',
+    '.vscode/mcp.json',
+    'config/guardrails.local.yaml',
+  ].includes(relPosix)) return true;
   return false;
 }
 
